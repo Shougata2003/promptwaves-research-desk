@@ -1,4 +1,4 @@
-"""Multi-agent debate (Bull, Bear, MacroRisk, Judge) with Brier-calibrated forecasts."""
+"""Multi-agent debate (Bull, Bear, MacroRisk, Judge) with pre-partitioned evidence."""
 
 from __future__ import annotations
 
@@ -95,9 +95,14 @@ class BullAnalyst:
         self,
         company_id: str,
         retriever: EvidenceIndex,
+        company_passages: dict[str, list[Passage]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Return ``(verified_claims, dropped_claims)`` for ``company_id``."""
-        grouped = retriever.get_company_passages(company_id)
+        grouped = (
+            company_passages
+            if company_passages is not None
+            else retriever.get_company_passages(company_id)
+        )
         raw_claims: list[dict[str, Any]] = []
         idx = 1
 
@@ -157,9 +162,14 @@ class BearAnalyst:
         self,
         company_id: str,
         retriever: EvidenceIndex,
+        company_passages: dict[str, list[Passage]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Return ``(verified_claims, dropped_claims)`` for ``company_id``."""
-        grouped = retriever.get_company_passages(company_id)
+        grouped = (
+            company_passages
+            if company_passages is not None
+            else retriever.get_company_passages(company_id)
+        )
         raw_claims: list[dict[str, Any]] = []
         idx = 1
 
@@ -227,11 +237,21 @@ class MacroRiskAnalyst:
         self,
         company_id: str,
         retriever: EvidenceIndex,
+        company_passages: dict[str, list[Passage]] | None = None,
+        company_meta: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Return ``(verified_claims, dropped_claims)`` for ``company_id``."""
-        meta = retriever.get_company_metadata(company_id)
+        meta = (
+            company_meta
+            if company_meta is not None
+            else retriever.get_company_metadata(company_id)
+        )
         sector = meta["sector"].lower()
-        grouped = retriever.get_company_passages(company_id)
+        grouped = (
+            company_passages
+            if company_passages is not None
+            else retriever.get_company_passages(company_id)
+        )
 
         avg_debt_to_eq = 0.0
         debt_samples = [
@@ -277,7 +297,6 @@ class MacroRiskAnalyst:
                 )
                 idx += 1
             elif float(passage.metrics.get("gdp_growth_pct", 0.0)) >= 6.5:
-                # Supportive macro backdrop offsets a small fraction of risk.
                 raw_claims.append(
                     _build_claim(
                         self.name,
@@ -332,9 +351,10 @@ class JudgeAgent:
         bear_claims: list[dict[str, Any]],
         macro_claims: list[dict[str, Any]],
         pre_dropped_count: int = 0,
+        company_passages: dict[str, list[Passage]] | None = None,
+        company_meta: dict[str, str] | None = None,
     ) -> CompanyForecast:
         """Verify all citations again and output a calibrated 4-week probability."""
-        # Defense-in-depth: re-verify every claim against the live retriever.
         verified_bull, dropped_bull = retriever.filter_verified_claims(bull_claims)
         verified_bear, dropped_bear = retriever.filter_verified_claims(bear_claims)
         verified_macro, dropped_macro = retriever.filter_verified_claims(macro_claims)
@@ -362,8 +382,6 @@ class JudgeAgent:
         )
         raw_prob = 1.0 / (1.0 + math.exp(-0.75 * net_score))
 
-        # Brier-aware calibration: shrink toward 0.50 as debate disagreement rises,
-        # preventing overconfident predictions that incur quadratic Brier penalties.
         evidence_total = bull_score + bear_score + macro_risk_score
         disagreement = (
             min(bull_score, bear_score + macro_risk_score) / max(evidence_total, 1e-6)
@@ -372,8 +390,16 @@ class JudgeAgent:
         shrunk_prob = 0.50 + shrinkage * (raw_prob - 0.50)
         calibrated_prob = round(_clamp(shrunk_prob, PROB_FLOOR, PROB_CEIL), 4)
 
-        meta = retriever.get_company_metadata(company_id)
-        grouped = retriever.get_company_passages(company_id)
+        meta = (
+            company_meta
+            if company_meta is not None
+            else retriever.get_company_metadata(company_id)
+        )
+        grouped = (
+            company_passages
+            if company_passages is not None
+            else retriever.get_company_passages(company_id)
+        )
 
         base_dd = 0.14
         vol_4w = 4.0
@@ -382,11 +408,8 @@ class JudgeAgent:
             base_dd = float(latest_price.metrics.get("stressed_drawdown_pct", 14.0)) / 100.0
             vol_4w = float(latest_price.metrics.get("volatility_4w_pct", 4.0))
 
-        # Severe macro stress slightly expands forward stressed drawdown.
         macro_dd_addon = min(0.06, 0.015 * macro_risk_score)
         stressed_drawdown = round(_clamp(base_dd + macro_dd_addon, 0.08, 0.35), 4)
-
-        # Expected 4-week excess return scaled by calibrated edge and volatility.
         expected_excess_return = round((calibrated_prob - 0.50) * (vol_4w * 2.2), 2)
 
         top_citations = [
@@ -423,7 +446,7 @@ class JudgeAgent:
 
 
 def run_research_debate(retriever: EvidenceIndex) -> list[CompanyForecast]:
-    """Run the 3-agent debate and JudgeAgent across all indexed companies."""
+    """Run the 3-agent debate using pre-partitioned O(1) ticker evidence."""
     bull = BullAnalyst()
     bear = BearAnalyst()
     macro = MacroRiskAnalyst()
@@ -431,9 +454,22 @@ def run_research_debate(retriever: EvidenceIndex) -> list[CompanyForecast]:
 
     forecasts: list[CompanyForecast] = []
     for company_id in retriever.list_company_ids():
-        bull_claims, bull_dropped = bull.analyze(company_id, retriever)
-        bear_claims, bear_dropped = bear.analyze(company_id, retriever)
-        macro_claims, macro_dropped = macro.analyze(company_id, retriever)
+        # Pre-partition once per ticker so analysts never re-scan or re-filter passages.
+        company_passages = retriever.get_company_passages(company_id)
+        company_meta = retriever.get_company_metadata(company_id)
+
+        bull_claims, bull_dropped = bull.analyze(
+            company_id, retriever, company_passages=company_passages
+        )
+        bear_claims, bear_dropped = bear.analyze(
+            company_id, retriever, company_passages=company_passages
+        )
+        macro_claims, macro_dropped = macro.analyze(
+            company_id,
+            retriever,
+            company_passages=company_passages,
+            company_meta=company_meta,
+        )
 
         pre_dropped = len(bull_dropped) + len(bear_dropped) + len(macro_dropped)
         verdict = judge.evaluate(
@@ -443,6 +479,8 @@ def run_research_debate(retriever: EvidenceIndex) -> list[CompanyForecast]:
             bear_claims=bear_claims,
             macro_claims=macro_claims,
             pre_dropped_count=pre_dropped,
+            company_passages=company_passages,
+            company_meta=company_meta,
         )
         forecasts.append(verdict)
 

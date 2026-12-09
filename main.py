@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
+import tracemalloc
 from typing import Any
 
 from src.agents import apply_live_market_shock, run_research_debate
@@ -334,7 +336,6 @@ def _sample_datasets() -> dict[str, list[dict[str, Any]]]:
             ),
             "metrics": {},
         },
-        # Baseline noise items intentionally included to verify quarantine at ingestion.
         {
             "doc_id": "NOISE_RUMOUR_01",
             "passage_id": "P1",
@@ -442,13 +443,26 @@ def run_full_pipeline(
     data_path = Path(data_dir)
     out_path = Path(output_path)
 
+    started_tracing = not tracemalloc.is_tracing()
+    if started_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+
+    t_total_start = time.perf_counter()
+
+    t0 = time.perf_counter()
     bootstrapped = bootstrap_sample_data(data_path)
     retriever = EvidenceIndex()
     baseline_sanitization = retriever.load_from_directory(data_path)
+    t_load_ms = (time.perf_counter() - t0) * 1000.0
 
+    t1 = time.perf_counter()
     baseline_forecasts = run_research_debate(retriever)
     baseline_portfolio = build_paper_portfolio(baseline_forecasts, capital_inr=capital_inr)
+    t_baseline_ms = (time.perf_counter() - t1) * 1000.0
 
+    t2 = time.perf_counter()
     shock_events = build_live_market_shocks()
     shock_result = apply_live_market_shock(
         retriever=retriever,
@@ -460,18 +474,49 @@ def run_full_pipeline(
         post_shock_forecasts,
         capital_inr=capital_inr,
     )
+    t_shock_ms = (time.perf_counter() - t2) * 1000.0
 
+    t3 = time.perf_counter()
     retail_explainer = explain_for_retail_investor(
         forecasts=post_shock_forecasts,
         portfolio=post_shock_portfolio,
         shock_result=shock_result,
     )
+    t_explainer_ms = (time.perf_counter() - t3) * 1000.0
+
+    # Warm lookup verification on indexed tickers to exercise O(1) + LRU cache hits.
+    for cid in retriever.list_company_ids():
+        retriever.get_company_passages(cid)
+
+    total_ms = (time.perf_counter() - t_total_start) * 1000.0
+    current_mem_bytes, peak_mem_bytes = tracemalloc.get_traced_memory()
+    if started_tracing:
+        tracemalloc.stop()
+
+    post_retriever: EvidenceIndex = shock_result["updated_retriever"]
+    performance_metrics: dict[str, Any] = {
+        "execution_latency_ms": {
+            "bootstrap_and_load_ms": round(t_load_ms, 3),
+            "baseline_debate_and_portfolio_ms": round(t_baseline_ms, 3),
+            "live_shock_reevaluation_ms": round(t_shock_ms, 3),
+            "explainer_ms": round(t_explainer_ms, 3),
+            "total_pipeline_ms": round(total_ms, 3),
+        },
+        "memory_usage": {
+            "current_memory_kb": round(current_mem_bytes / 1024.0, 2),
+            "peak_memory_kb": round(peak_mem_bytes / 1024.0, 2),
+        },
+        "cache_metrics": {
+            "baseline_retriever": retriever.get_cache_metrics(),
+            "post_shock_retriever": post_retriever.get_cache_metrics(),
+        },
+    }
 
     payload: dict[str, Any] = {
         "vertical": "Signal in the Noise — PromptWaves Autonomous AI Research Desk",
         "bootstrapped_sample_data": bootstrapped,
         "indexed_passage_count_baseline": len(retriever),
-        "indexed_passage_count_post_shock": len(shock_result["updated_retriever"]),
+        "indexed_passage_count_post_shock": len(post_retriever),
         "baseline_sanitization": baseline_sanitization.summary(),
         "baseline_forecasts": [f.to_dict() for f in baseline_forecasts],
         "baseline_portfolio": baseline_portfolio,
@@ -484,11 +529,12 @@ def run_full_pipeline(
         "post_shock_forecasts": [f.to_dict() for f in post_shock_forecasts],
         "post_shock_portfolio": post_shock_portfolio,
         "retail_explainer": retail_explainer,
+        "performance_metrics": performance_metrics,
     }
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
 
     return payload
 
@@ -498,15 +544,24 @@ def main() -> None:
     result = run_full_pipeline()
     post_portfolio = result["post_shock_portfolio"]
     shock = result["live_market_shock_verification"]
+    perf = result["performance_metrics"]
+    cache_stats = perf["cache_metrics"]["baseline_retriever"]
 
     print("=== PromptWaves Research Desk: Signal in the Noise ===")
-    print(f"Indexed passages (baseline -> post-shock): "
-          f"{result['indexed_passage_count_baseline']} -> "
-          f"{result['indexed_passage_count_post_shock']}")
+    print(
+        f"Indexed passages (baseline -> post-shock): "
+        f"{result['indexed_passage_count_baseline']} -> "
+        f"{result['indexed_passage_count_post_shock']}"
+    )
     print(f"Live shock accepted: {shock['accepted_doc_ids']}")
     print(
         "Live shock quarantined: "
         f"{[(q['doc_id'], q['reason']) for q in shock['quarantined_events']]}"
+    )
+    print(
+        f"Efficiency: total={perf['execution_latency_ms']['total_pipeline_ms']:.2f} ms, "
+        f"peak_mem={perf['memory_usage']['peak_memory_kb']:.2f} KB, "
+        f"cache_hits={cache_stats['total_hits']} (hit_rate={cache_stats['hit_rate']:.2%})"
     )
     print("\nPost-shock 4-week calibrated probabilities:")
     for f in result["post_shock_forecasts"]:
