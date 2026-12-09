@@ -1,0 +1,9 @@
+# Data and local outputs/caches
+data/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*$py.class
+.env
+.DS_Store
