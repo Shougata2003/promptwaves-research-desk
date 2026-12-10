@@ -6,11 +6,13 @@ from dataclasses import asdict, dataclass
 import math
 from typing import Any
 
+from src.config import CalibrationConfig
 from src.retriever import EvidenceIndex, Passage
 
 
-PROB_FLOOR = 0.30
-PROB_CEIL = 0.78
+DEFAULT_CALIBRATION = CalibrationConfig()
+PROB_FLOOR = DEFAULT_CALIBRATION.prob_floor
+PROB_CEIL = DEFAULT_CALIBRATION.prob_ceil
 
 RATE_SENSITIVE_SECTORS: frozenset[str] = frozenset(
     {"financials", "auto", "real estate", "infra", "infrastructure", "banking"}
@@ -86,6 +88,46 @@ def _build_claim(
     }
 
 
+def _score_bull_fundamental(passage: Passage) -> float | None:
+    rev_growth = float(passage.metrics.get("revenue_growth_yoy_pct", 0.0))
+    margin_bps = float(passage.metrics.get("ebitda_margin_change_bps", 0.0))
+    text_hits = _keyword_hits(f"{passage.title} {passage.text}", BULL_TEXT_CUES)
+    if rev_growth < 10.0 and margin_bps < 40.0 and text_hits < 2:
+        return None
+    return _clamp(
+        0.40 + max(0.0, rev_growth) / 30.0 + max(0.0, margin_bps) / 250.0 + 0.12 * min(text_hits, 3),
+        0.45,
+        1.40,
+    )
+
+
+def _score_bear_fundamental(passage: Passage) -> float | None:
+    pe_premium = float(passage.metrics.get("pe_premium_pct", 0.0))
+    margin_bps = float(passage.metrics.get("ebitda_margin_change_bps", 0.0))
+    debt_to_eq = float(passage.metrics.get("debt_to_equity", 0.0))
+    text_hits = _keyword_hits(f"{passage.title} {passage.text}", BEAR_TEXT_CUES)
+    if pe_premium < 20.0 and margin_bps > -40.0 and debt_to_eq < 0.9 and text_hits < 2:
+        return None
+    return _clamp(
+        0.38
+        + max(0.0, pe_premium) / 90.0
+        + max(0.0, -margin_bps) / 220.0
+        + max(0.0, debt_to_eq - 0.5) * 0.35
+        + 0.12 * min(text_hits, 3),
+        0.40,
+        1.40,
+    )
+
+
+def _sector_multiplier(sector: str) -> float:
+    lowered = sector.lower()
+    if lowered in RATE_SENSITIVE_SECTORS:
+        return 1.35
+    if lowered in DEFENSIVE_SECTORS:
+        return 0.60
+    return 0.95
+
+
 class BullAnalyst:
     """Identifies bullish fundamental and momentum catalysts backed by indexed citations."""
 
@@ -97,46 +139,37 @@ class BullAnalyst:
         retriever: EvidenceIndex,
         company_passages: dict[str, list[Passage]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return ``(verified_claims, dropped_claims)`` for ``company_id``."""
-        grouped = (
-            company_passages
-            if company_passages is not None
-            else retriever.get_company_passages(company_id)
-        )
+        """Extract verified bullish claims for ``company_id``.
+
+        Args:
+            company_id: Target anonymised ticker identifier.
+            retriever: EvidenceIndex used for fallback lookup and citation verification.
+            company_passages: Optional pre-partitioned passages for O(1) reuse.
+
+        Returns:
+            Tuple of ``(verified_claims, dropped_claims)``.
+        """
+        grouped = company_passages if company_passages is not None else retriever.get_company_passages(company_id)
         raw_claims: list[dict[str, Any]] = []
-        idx = 1
 
         for passage in grouped["price"]:
             excess_4w = float(passage.metrics.get("excess_return_4w_pct", 0.0))
             if excess_4w > 0.0:
-                strength = _clamp(0.45 + excess_4w / 10.0, 0.45, 1.35)
                 raw_claims.append(
                     _build_claim(
                         self.name,
                         company_id,
                         "bull",
                         f"4-week price performance beat the index by +{excess_4w:.1f}%.",
-                        strength,
+                        _clamp(0.45 + excess_4w / 10.0, 0.45, 1.35),
                         passage,
-                        idx,
+                        len(raw_claims) + 1,
                     )
                 )
-                idx += 1
 
         for passage in grouped["filing"] + grouped["transcript"] + grouped["news"]:
-            rev_growth = float(passage.metrics.get("revenue_growth_yoy_pct", 0.0))
-            margin_bps = float(passage.metrics.get("ebitda_margin_change_bps", 0.0))
-            text_hits = _keyword_hits(f"{passage.title} {passage.text}", BULL_TEXT_CUES)
-
-            if rev_growth >= 10.0 or margin_bps >= 40.0 or text_hits >= 2:
-                strength = _clamp(
-                    0.40
-                    + max(0.0, rev_growth) / 30.0
-                    + max(0.0, margin_bps) / 250.0
-                    + 0.12 * min(text_hits, 3),
-                    0.45,
-                    1.40,
-                )
+            strength = _score_bull_fundamental(passage)
+            if strength is not None:
                 raw_claims.append(
                     _build_claim(
                         self.name,
@@ -145,10 +178,9 @@ class BullAnalyst:
                         f"{passage.title}: {passage.text}",
                         strength,
                         passage,
-                        idx,
+                        len(raw_claims) + 1,
                     )
                 )
-                idx += 1
 
         return retriever.filter_verified_claims(raw_claims)
 
@@ -164,54 +196,39 @@ class BearAnalyst:
         retriever: EvidenceIndex,
         company_passages: dict[str, list[Passage]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return ``(verified_claims, dropped_claims)`` for ``company_id``."""
-        grouped = (
-            company_passages
-            if company_passages is not None
-            else retriever.get_company_passages(company_id)
-        )
+        """Extract verified bearish claims for ``company_id``.
+
+        Args:
+            company_id: Target anonymised ticker identifier.
+            retriever: EvidenceIndex used for fallback lookup and citation verification.
+            company_passages: Optional pre-partitioned passages for O(1) reuse.
+
+        Returns:
+            Tuple of ``(verified_claims, dropped_claims)``.
+        """
+        grouped = company_passages if company_passages is not None else retriever.get_company_passages(company_id)
         raw_claims: list[dict[str, Any]] = []
-        idx = 1
 
         for passage in grouped["price"]:
             excess_4w = float(passage.metrics.get("excess_return_4w_pct", 0.0))
             vol_4w = float(passage.metrics.get("volatility_4w_pct", 0.0))
             if excess_4w < 0.0 or vol_4w >= 5.0:
-                strength = _clamp(
-                    0.40 + max(0.0, -excess_4w) / 10.0 + max(0.0, vol_4w - 4.0) / 8.0,
-                    0.40,
-                    1.35,
-                )
+                strength = _clamp(0.40 + max(0.0, -excess_4w) / 10.0 + max(0.0, vol_4w - 4.0) / 8.0, 0.40, 1.35)
                 raw_claims.append(
                     _build_claim(
                         self.name,
                         company_id,
                         "bear",
-                        f"Price/volatility caution: 4W excess return {excess_4w:+.1f}%, "
-                        f"4W volatility {vol_4w:.1f}%.",
+                        f"Price/volatility caution: 4W excess return {excess_4w:+.1f}%, 4W volatility {vol_4w:.1f}%.",
                         strength,
                         passage,
-                        idx,
+                        len(raw_claims) + 1,
                     )
                 )
-                idx += 1
 
         for passage in grouped["filing"] + grouped["transcript"] + grouped["news"]:
-            pe_premium = float(passage.metrics.get("pe_premium_pct", 0.0))
-            margin_bps = float(passage.metrics.get("ebitda_margin_change_bps", 0.0))
-            debt_to_eq = float(passage.metrics.get("debt_to_equity", 0.0))
-            text_hits = _keyword_hits(f"{passage.title} {passage.text}", BEAR_TEXT_CUES)
-
-            if pe_premium >= 20.0 or margin_bps <= -40.0 or debt_to_eq >= 0.9 or text_hits >= 2:
-                strength = _clamp(
-                    0.38
-                    + max(0.0, pe_premium) / 90.0
-                    + max(0.0, -margin_bps) / 220.0
-                    + max(0.0, debt_to_eq - 0.5) * 0.35
-                    + 0.12 * min(text_hits, 3),
-                    0.40,
-                    1.40,
-                )
+            strength = _score_bear_fundamental(passage)
+            if strength is not None:
                 raw_claims.append(
                     _build_claim(
                         self.name,
@@ -220,10 +237,9 @@ class BearAnalyst:
                         f"{passage.title}: {passage.text}",
                         strength,
                         passage,
-                        idx,
+                        len(raw_claims) + 1,
                     )
                 )
-                idx += 1
 
         return retriever.filter_verified_claims(raw_claims)
 
@@ -240,77 +256,60 @@ class MacroRiskAnalyst:
         company_passages: dict[str, list[Passage]] | None = None,
         company_meta: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return ``(verified_claims, dropped_claims)`` for ``company_id``."""
-        meta = (
-            company_meta
-            if company_meta is not None
-            else retriever.get_company_metadata(company_id)
-        )
-        sector = meta["sector"].lower()
-        grouped = (
-            company_passages
-            if company_passages is not None
-            else retriever.get_company_passages(company_id)
-        )
-
-        avg_debt_to_eq = 0.0
+        """Extract verified macro risk or tailwind claims for ``company_id``."""
+        meta = company_meta if company_meta is not None else retriever.get_company_metadata(company_id)
+        grouped = company_passages if company_passages is not None else retriever.get_company_passages(company_id)
         debt_samples = [
             float(p.metrics["debt_to_equity"])
             for p in grouped["filing"] + grouped["transcript"]
             if "debt_to_equity" in p.metrics
         ]
-        if debt_samples:
-            avg_debt_to_eq = sum(debt_samples) / len(debt_samples)
-
+        avg_debt = sum(debt_samples) / len(debt_samples) if debt_samples else 0.0
+        sector_mult = _sector_multiplier(meta["sector"])
         raw_claims: list[dict[str, Any]] = []
-        idx = 1
 
         for passage in grouped["macro"]:
-            rate_bps = float(passage.metrics.get("repo_rate_change_bps", 0.0))
-            cpi_yoy = float(passage.metrics.get("cpi_yoy_pct", 0.0))
-            risk_hits = _keyword_hits(f"{passage.title} {passage.text}", MACRO_RISK_CUES)
-
-            if rate_bps > 0 or cpi_yoy >= 5.5 or risk_hits >= 1:
-                sector_mult = (
-                    1.35
-                    if sector in RATE_SENSITIVE_SECTORS
-                    else (0.60 if sector in DEFENSIVE_SECTORS else 0.95)
-                )
-                leverage_addon = 0.25 * max(0.0, avg_debt_to_eq - 0.4)
-                base_pressure = (
-                    max(0.0, rate_bps) / 45.0
-                    + max(0.0, cpi_yoy - 5.0) / 4.0
-                    + 0.14 * min(risk_hits, 3)
-                )
-                strength = _clamp(base_pressure * sector_mult + leverage_addon, 0.20, 1.50)
-                raw_claims.append(
-                    _build_claim(
-                        self.name,
-                        company_id,
-                        "macro_risk",
-                        f"{passage.title} (sector sensitivity={sector_mult:.2f}x): "
-                        f"{passage.text}",
-                        strength,
-                        passage,
-                        idx,
-                    )
-                )
-                idx += 1
-            elif float(passage.metrics.get("gdp_growth_pct", 0.0)) >= 6.5:
-                raw_claims.append(
-                    _build_claim(
-                        self.name,
-                        company_id,
-                        "macro_tailwind",
-                        f"{passage.title}: {passage.text}",
-                        0.30,
-                        passage,
-                        idx,
-                    )
-                )
-                idx += 1
+            claim = self._evaluate_macro_passage(company_id, passage, sector_mult, avg_debt, len(raw_claims) + 1)
+            if claim is not None:
+                raw_claims.append(claim)
 
         return retriever.filter_verified_claims(raw_claims)
+
+    def _evaluate_macro_passage(
+        self,
+        company_id: str,
+        passage: Passage,
+        sector_mult: float,
+        avg_debt: float,
+        idx: int,
+    ) -> dict[str, Any] | None:
+        rate_bps = float(passage.metrics.get("repo_rate_change_bps", 0.0))
+        cpi_yoy = float(passage.metrics.get("cpi_yoy_pct", 0.0))
+        risk_hits = _keyword_hits(f"{passage.title} {passage.text}", MACRO_RISK_CUES)
+
+        if rate_bps > 0 or cpi_yoy >= 5.5 or risk_hits >= 1:
+            base = max(0.0, rate_bps) / 45.0 + max(0.0, cpi_yoy - 5.0) / 4.0 + 0.14 * min(risk_hits, 3)
+            strength = _clamp(base * sector_mult + 0.25 * max(0.0, avg_debt - 0.4), 0.20, 1.50)
+            return _build_claim(
+                self.name,
+                company_id,
+                "macro_risk",
+                f"{passage.title} (sector sensitivity={sector_mult:.2f}x): {passage.text}",
+                strength,
+                passage,
+                idx,
+            )
+        if float(passage.metrics.get("gdp_growth_pct", 0.0)) >= 6.5:
+            return _build_claim(
+                self.name,
+                company_id,
+                "macro_tailwind",
+                f"{passage.title}: {passage.text}",
+                0.30,
+                passage,
+                idx,
+            )
+        return None
 
 
 @dataclass(frozen=True)
@@ -341,7 +340,50 @@ class CompanyForecast:
 
 
 class JudgeAgent:
-    """Synthesizes verified analyst debate into a Brier-calibrated probability in [0.30, 0.78]."""
+    """Synthesizes verified debate claims into a Brier-calibrated probability."""
+
+    def __init__(self, config: CalibrationConfig = DEFAULT_CALIBRATION) -> None:
+        """Initialize judge with immutable ``CalibrationConfig``."""
+        self.config = config
+
+    def _calibrate_probability(
+        self,
+        bull_score: float,
+        bear_score: float,
+        macro_risk_score: float,
+        macro_tailwind_score: float,
+    ) -> tuple[float, float, float]:
+        cfg = self.config
+        net_score = (bull_score + cfg.macro_tailwind_weight * macro_tailwind_score) - (
+            bear_score + cfg.macro_risk_weight * macro_risk_score
+        )
+        raw_prob = 1.0 / (1.0 + math.exp(-cfg.logit_slope * net_score))
+        evidence_total = bull_score + bear_score + macro_risk_score
+        disagreement = min(bull_score, bear_score + macro_risk_score) / max(evidence_total, 1e-6)
+        shrinkage = round(
+            _clamp(cfg.base_shrinkage - cfg.disagreement_penalty * disagreement, cfg.min_shrinkage, cfg.max_shrinkage),
+            4,
+        )
+        calibrated = round(_clamp(0.50 + shrinkage * (raw_prob - 0.50), cfg.prob_floor, cfg.prob_ceil), 4)
+        return round(raw_prob, 4), calibrated, shrinkage
+
+    def _estimate_risk_and_return(
+        self,
+        grouped: dict[str, list[Passage]],
+        calibrated_prob: float,
+        macro_risk_score: float,
+    ) -> tuple[float, float]:
+        cfg = self.config
+        base_dd = cfg.base_drawdown_default
+        vol_4w = cfg.default_vol_4w
+        if grouped["price"]:
+            latest = grouped["price"][-1]
+            base_dd = float(latest.metrics.get("stressed_drawdown_pct", base_dd * 100.0)) / 100.0
+            vol_4w = float(latest.metrics.get("volatility_4w_pct", vol_4w))
+        macro_addon = min(cfg.max_macro_dd_addon, cfg.macro_dd_per_risk * macro_risk_score)
+        stressed_dd = round(_clamp(base_dd + macro_addon, cfg.min_stressed_drawdown, cfg.max_stressed_drawdown), 4)
+        excess_ret = round((calibrated_prob - 0.50) * (vol_4w * cfg.expected_return_vol_mult), 2)
+        return stressed_dd, excess_ret
 
     def evaluate(
         self,
@@ -354,180 +396,127 @@ class JudgeAgent:
         company_passages: dict[str, list[Passage]] | None = None,
         company_meta: dict[str, str] | None = None,
     ) -> CompanyForecast:
-        """Verify all citations again and output a calibrated 4-week probability."""
-        verified_bull, dropped_bull = retriever.filter_verified_claims(bull_claims)
-        verified_bear, dropped_bear = retriever.filter_verified_claims(bear_claims)
-        verified_macro, dropped_macro = retriever.filter_verified_claims(macro_claims)
+        """Re-verify all citations and output a Brier-calibrated 4-week forecast."""
+        v_bull, d_bull = retriever.filter_verified_claims(bull_claims)
+        v_bear, d_bear = retriever.filter_verified_claims(bear_claims)
+        v_macro, d_macro = retriever.filter_verified_claims(macro_claims)
 
-        total_dropped = (
-            pre_dropped_count + len(dropped_bull) + len(dropped_bear) + len(dropped_macro)
-        )
+        bull_score = sum(float(c.get("strength", 0.0)) for c in v_bull)
+        bear_score = sum(float(c.get("strength", 0.0)) for c in v_bear)
+        macro_risk = sum(float(c.get("strength", 0.0)) for c in v_macro if c.get("stance") != "macro_tailwind")
+        macro_tail = sum(float(c.get("strength", 0.0)) for c in v_macro if c.get("stance") == "macro_tailwind")
 
-        bull_score = sum(float(c.get("strength", 0.0)) for c in verified_bull)
-        bear_score = sum(float(c.get("strength", 0.0)) for c in verified_bear)
+        raw_prob, cal_prob, shrinkage = self._calibrate_probability(bull_score, bear_score, macro_risk, macro_tail)
+        meta = company_meta if company_meta is not None else retriever.get_company_metadata(company_id)
+        grouped = company_passages if company_passages is not None else retriever.get_company_passages(company_id)
+        stressed_dd, excess_ret = self._estimate_risk_and_return(grouped, cal_prob, macro_risk)
 
-        macro_risk_score = sum(
-            float(c.get("strength", 0.0))
-            for c in verified_macro
-            if c.get("stance") != "macro_tailwind"
-        )
-        macro_tailwind_score = sum(
-            float(c.get("strength", 0.0))
-            for c in verified_macro
-            if c.get("stance") == "macro_tailwind"
-        )
-
-        net_score = (bull_score + 0.50 * macro_tailwind_score) - (
-            bear_score + 0.80 * macro_risk_score
-        )
-        raw_prob = 1.0 / (1.0 + math.exp(-0.75 * net_score))
-
-        evidence_total = bull_score + bear_score + macro_risk_score
-        disagreement = (
-            min(bull_score, bear_score + macro_risk_score) / max(evidence_total, 1e-6)
-        )
-        shrinkage = round(_clamp(0.72 - 0.30 * disagreement, 0.45, 0.72), 4)
-        shrunk_prob = 0.50 + shrinkage * (raw_prob - 0.50)
-        calibrated_prob = round(_clamp(shrunk_prob, PROB_FLOOR, PROB_CEIL), 4)
-
-        meta = (
-            company_meta
-            if company_meta is not None
-            else retriever.get_company_metadata(company_id)
-        )
-        grouped = (
-            company_passages
-            if company_passages is not None
-            else retriever.get_company_passages(company_id)
-        )
-
-        base_dd = 0.14
-        vol_4w = 4.0
-        if grouped["price"]:
-            latest_price = grouped["price"][-1]
-            base_dd = float(latest_price.metrics.get("stressed_drawdown_pct", 14.0)) / 100.0
-            vol_4w = float(latest_price.metrics.get("volatility_4w_pct", 4.0))
-
-        macro_dd_addon = min(0.06, 0.015 * macro_risk_score)
-        stressed_drawdown = round(_clamp(base_dd + macro_dd_addon, 0.08, 0.35), 4)
-        expected_excess_return = round((calibrated_prob - 0.50) * (vol_4w * 2.2), 2)
-
-        top_citations = [
-            f"({c['doc_id']}, {c['passage_id']})"
-            for c in (verified_bull[:2] + verified_bear[:1] + verified_macro[:1])
-        ]
-        citation_str = ", ".join(top_citations) if top_citations else "no verified citations"
+        cites = [f"({c['doc_id']}, {c['passage_id']})" for c in (v_bull[:2] + v_bear[:1] + v_macro[:1])]
         rationale = (
-            f"{meta['company_name']} ({meta['sector']}): Bull={bull_score:.2f}, "
-            f"Bear={bear_score:.2f}, MacroRisk={macro_risk_score:.2f}. "
-            f"Brier-shrunk probability={calibrated_prob:.2%} (range 30%-78%) "
-            f"grounded in {citation_str}."
+            f"{meta['company_name']} ({meta['sector']}): Bull={bull_score:.2f}, Bear={bear_score:.2f}, "
+            f"MacroRisk={macro_risk:.2f}. Brier-shrunk probability={cal_prob:.2%} "
+            f"(range {self.config.prob_floor:.0%}-{self.config.prob_ceil:.0%}) "
+            f"grounded in {', '.join(cites) if cites else 'no verified citations'}."
         )
 
         return CompanyForecast(
             company_id=company_id,
             company_name=meta["company_name"],
             sector=meta["sector"],
-            horizon_weeks=4,
-            raw_probability=round(raw_prob, 4),
-            calibrated_probability=calibrated_prob,
+            horizon_weeks=self.config.horizon_weeks,
+            raw_probability=raw_prob,
+            calibrated_probability=cal_prob,
             calibration_shrinkage=shrinkage,
-            expected_excess_return_4w=expected_excess_return,
-            stressed_drawdown=stressed_drawdown,
+            expected_excess_return_4w=excess_ret,
+            stressed_drawdown=stressed_dd,
             bull_score=round(bull_score, 4),
             bear_score=round(bear_score, 4),
-            macro_risk_score=round(macro_risk_score, 4),
-            bull_claims=verified_bull,
-            bear_claims=verified_bear,
-            macro_claims=verified_macro,
-            dropped_uncited_claims=total_dropped,
+            macro_risk_score=round(macro_risk, 4),
+            bull_claims=v_bull,
+            bear_claims=v_bear,
+            macro_claims=v_macro,
+            dropped_uncited_claims=pre_dropped_count + len(d_bull) + len(d_bear) + len(d_macro),
             rationale=rationale,
         )
 
 
-def run_research_debate(retriever: EvidenceIndex) -> list[CompanyForecast]:
+def run_research_debate(
+    retriever: EvidenceIndex,
+    calibration_config: CalibrationConfig = DEFAULT_CALIBRATION,
+) -> list[CompanyForecast]:
     """Run the 3-agent debate using pre-partitioned O(1) ticker evidence."""
-    bull = BullAnalyst()
-    bear = BearAnalyst()
-    macro = MacroRiskAnalyst()
-    judge = JudgeAgent()
-
+    bull, bear, macro = BullAnalyst(), BearAnalyst(), MacroRiskAnalyst()
+    judge = JudgeAgent(config=calibration_config)
     forecasts: list[CompanyForecast] = []
+
     for company_id in retriever.list_company_ids():
-        # Pre-partition once per ticker so analysts never re-scan or re-filter passages.
-        company_passages = retriever.get_company_passages(company_id)
-        company_meta = retriever.get_company_metadata(company_id)
-
-        bull_claims, bull_dropped = bull.analyze(
-            company_id, retriever, company_passages=company_passages
+        passages = retriever.get_company_passages(company_id)
+        meta = retriever.get_company_metadata(company_id)
+        b_claims, b_drop = bull.analyze(company_id, retriever, company_passages=passages)
+        r_claims, r_drop = bear.analyze(company_id, retriever, company_passages=passages)
+        m_claims, m_drop = macro.analyze(company_id, retriever, company_passages=passages, company_meta=meta)
+        forecasts.append(
+            judge.evaluate(
+                company_id=company_id,
+                retriever=retriever,
+                bull_claims=b_claims,
+                bear_claims=r_claims,
+                macro_claims=m_claims,
+                pre_dropped_count=len(b_drop) + len(r_drop) + len(m_drop),
+                company_passages=passages,
+                company_meta=meta,
+            )
         )
-        bear_claims, bear_dropped = bear.analyze(
-            company_id, retriever, company_passages=company_passages
-        )
-        macro_claims, macro_dropped = macro.analyze(
-            company_id,
-            retriever,
-            company_passages=company_passages,
-            company_meta=company_meta,
-        )
-
-        pre_dropped = len(bull_dropped) + len(bear_dropped) + len(macro_dropped)
-        verdict = judge.evaluate(
-            company_id=company_id,
-            retriever=retriever,
-            bull_claims=bull_claims,
-            bear_claims=bear_claims,
-            macro_claims=macro_claims,
-            pre_dropped_count=pre_dropped,
-            company_passages=company_passages,
-            company_meta=company_meta,
-        )
-        forecasts.append(verdict)
 
     forecasts.sort(key=lambda item: -item.calibrated_probability)
     return forecasts
 
 
-def apply_live_market_shock(
-    retriever: EvidenceIndex,
-    shock_events: list[dict[str, Any]],
-    baseline_forecasts: list[CompanyForecast] | None = None,
-) -> dict[str, Any]:
-    """Sanitize incoming live shock events, index valid ones, and re-evaluate forecasts."""
-    baseline = (
-        baseline_forecasts
-        if baseline_forecasts is not None
-        else run_research_debate(retriever)
-    )
-    baseline_map = {f.company_id: f for f in baseline}
-
-    shock_retriever = retriever.clone()
-    sanitization_report = shock_retriever.add_items(shock_events, sanitize=True)
-    post_forecasts = run_research_debate(shock_retriever)
-
-    probability_deltas: list[dict[str, Any]] = []
+def _compute_probability_deltas(
+    baseline_map: dict[str, CompanyForecast],
+    post_forecasts: list[CompanyForecast],
+) -> list[dict[str, Any]]:
+    deltas: list[dict[str, Any]] = []
     for after in post_forecasts:
         before = baseline_map.get(after.company_id)
         before_prob = before.calibrated_probability if before else 0.50
-        delta = round(after.calibrated_probability - before_prob, 4)
-        probability_deltas.append(
+        deltas.append(
             {
                 "company_id": after.company_id,
                 "company_name": after.company_name,
                 "sector": after.sector,
                 "before_probability": before_prob,
                 "after_probability": after.calibrated_probability,
-                "probability_delta": delta,
+                "probability_delta": round(after.calibrated_probability - before_prob, 4),
                 "before_stressed_drawdown": before.stressed_drawdown if before else None,
                 "after_stressed_drawdown": after.stressed_drawdown,
             }
         )
+    return deltas
+
+
+def apply_live_market_shock(
+    retriever: EvidenceIndex,
+    shock_events: list[dict[str, Any]],
+    baseline_forecasts: list[CompanyForecast] | None = None,
+    calibration_config: CalibrationConfig = DEFAULT_CALIBRATION,
+) -> dict[str, Any]:
+    """Sanitize incoming live shock events, index valid ones, and re-evaluate forecasts."""
+    baseline = (
+        baseline_forecasts
+        if baseline_forecasts is not None
+        else run_research_debate(retriever, calibration_config=calibration_config)
+    )
+    baseline_map = {f.company_id: f for f in baseline}
+    shock_retriever = retriever.clone()
+    sanitization_report = shock_retriever.add_items(shock_events, sanitize=True)
+    post_forecasts = run_research_debate(shock_retriever, calibration_config=calibration_config)
 
     return {
         "sanitization": sanitization_report.summary(),
         "accepted_shocks": sanitization_report.clean_items,
         "quarantined_shocks": [q.to_dict() for q in sanitization_report.quarantined_items],
         "post_shock_forecasts": post_forecasts,
-        "probability_deltas": probability_deltas,
+        "probability_deltas": _compute_probability_deltas(baseline_map, post_forecasts),
         "updated_retriever": shock_retriever,
     }

@@ -1,4 +1,4 @@
-"""O(1)-indexed evidence retriever with LRU memoization and (doc_id, passage_id) citation gating."""
+"""O(1)-indexed evidence retriever with LRU caching, path containment, and citation gating."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from src.exceptions import SecurityViolationError
 from src.sanitizer import SanitizationReport, sanitize_inputs
 
 
@@ -29,7 +30,7 @@ TICKER_BUCKETS: tuple[str, ...] = ("price", "filing", "transcript", "news")
 
 @dataclass(frozen=True)
 class Passage:
-    """An indexed, sanitized evidence passage keyed by (doc_id, passage_id)."""
+    """An indexed, sanitized evidence passage keyed by ``(doc_id, passage_id)``."""
 
     doc_id: str
     passage_id: str
@@ -58,10 +59,53 @@ def _passage_sort_key(passage: Passage) -> tuple[str, str, str]:
     return (passage.date, passage.doc_id, passage.passage_id)
 
 
+def _read_contained_json(json_path: Path, base_dir: Path) -> list[dict[str, Any]]:
+    """Read JSON records while enforcing canonical ``base_dir`` containment."""
+    resolved_file = json_path.resolve()
+    if not resolved_file.is_relative_to(base_dir):
+        raise SecurityViolationError(f"Path traversal blocked outside data dir: {json_path}")
+
+    with resolved_file.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict) and isinstance(payload.get("records"), list):
+        return [item for item in payload["records"] if isinstance(item, dict)]
+    return []
+
+
+def _item_to_passage(item: dict[str, Any]) -> Passage | None:
+    """Convert a sanitized dictionary record into a ``Passage`` if required keys exist."""
+    doc_id = str(item.get("doc_id", "")).strip()
+    passage_id = str(item.get("passage_id", "")).strip()
+    text = str(item.get("text", "")).strip()
+    if not doc_id or not passage_id or not text:
+        return None
+
+    source_type = str(item.get("source_type", "verified_news")).strip().lower()
+    category = str(item.get("category") or SOURCE_TO_CATEGORY.get(source_type, "news")).strip().lower()
+    return Passage(
+        doc_id=doc_id,
+        passage_id=passage_id,
+        company_id=item.get("company_id"),
+        company_name=item.get("company_name"),
+        sector=item.get("sector"),
+        category=category,
+        source_type=source_type,
+        title=str(item.get("title", "")).strip(),
+        text=text,
+        date=str(item.get("date", "")).strip(),
+        verified=bool(item.get("verified", False)),
+        metrics=dict(item.get("metrics") or {}),
+    )
+
+
 class EvidenceIndex:
     """In-memory retriever with O(1) dictionary indexes, LRU caching, and citation verification."""
 
     def __init__(self) -> None:
+        """Initialize empty O(1) index tables and LRU memoized accessors."""
         self._passages: dict[tuple[str, str], Passage] = {}
         self.passages_by_ticker: dict[str, dict[str, list[Passage]]] = {}
         self.macro_passages: list[Passage] = []
@@ -69,12 +113,7 @@ class EvidenceIndex:
         self._company_metadata: dict[str, dict[str, str]] = {}
         self._token_index: dict[str, set[tuple[str, str]]] = {}
         self._version: int = 0
-        self._init_caches()
-
-    def _init_caches(self) -> None:
-        self._cached_company_passages = lru_cache(maxsize=256)(
-            self._build_company_passages
-        )
+        self._cached_company_passages = lru_cache(maxsize=256)(self._build_company_passages)
         self._cached_search = lru_cache(maxsize=256)(self._compute_search)
 
     def clear_caches(self) -> None:
@@ -85,133 +124,116 @@ class EvidenceIndex:
     def __len__(self) -> int:
         return len(self._passages)
 
+    def _upsert_ticker_passage(self, passage: Passage, replace: bool) -> None:
+        cid = passage.company_id
+        if not cid:
+            return
+        if cid not in self.passages_by_ticker:
+            self.passages_by_ticker[cid] = {bucket: [] for bucket in TICKER_BUCKETS}
+        bucket = passage.category if passage.category in TICKER_BUCKETS else "news"
+        if replace:
+            self.passages_by_ticker[cid][bucket] = [
+                p for p in self.passages_by_ticker[cid][bucket] if p.citation != passage.citation
+            ]
+        self.passages_by_ticker[cid][bucket].append(passage)
+        if cid not in self._company_metadata or passage.company_name:
+            self._company_metadata[cid] = {
+                "company_id": cid,
+                "company_name": passage.company_name or cid,
+                "sector": passage.sector or "Diversified",
+            }
+
     def _index_passage(self, passage: Passage) -> None:
-        """Insert or update ``passage`` across all O(1) lookup structures."""
         key = passage.citation
-        already_present = key in self._passages
+        replace = key in self._passages
         self._passages[key] = passage
 
         if passage.category == "macro":
-            if already_present:
+            if replace:
                 self.macro_passages = [p for p in self.macro_passages if p.citation != key]
             self.macro_passages.append(passage)
-        elif passage.company_id:
-            cid = passage.company_id
-            if cid not in self.passages_by_ticker:
-                self.passages_by_ticker[cid] = {bucket: [] for bucket in TICKER_BUCKETS}
-            bucket = passage.category if passage.category in TICKER_BUCKETS else "news"
-            if already_present:
-                self.passages_by_ticker[cid][bucket] = [
-                    p for p in self.passages_by_ticker[cid][bucket] if p.citation != key
-                ]
-            self.passages_by_ticker[cid][bucket].append(passage)
-
-            if cid not in self._company_metadata or passage.company_name:
-                self._company_metadata[cid] = {
-                    "company_id": cid,
-                    "company_name": passage.company_name or cid,
-                    "sector": passage.sector or "Diversified",
-                }
+        else:
+            self._upsert_ticker_passage(passage, replace)
 
         if passage.category == "price" or passage.company_id is None:
-            if already_present:
+            if replace:
                 self.market_passages = [p for p in self.market_passages if p.citation != key]
             self.market_passages.append(passage)
 
         for token in _tokenize(f"{passage.title} {passage.text}"):
-            if token not in self._token_index:
-                self._token_index[token] = set()
-            self._token_index[token].add(key)
+            self._token_index.setdefault(token, set()).add(key)
 
-    def add_items(
-        self,
-        items: list[dict[str, Any]],
-        sanitize: bool = True,
-    ) -> SanitizationReport:
-        """Sanitize (by default) and index records under ``(doc_id, passage_id)``."""
-        if sanitize:
-            report = sanitize_inputs(items)
-            records = report.clean_items
-        else:
-            report = SanitizationReport(clean_items=list(items), quarantined_items=[])
-            records = items
+    def _sort_touched(self, tickers: set[str], macro: bool, market: bool) -> None:
+        if macro:
+            self.macro_passages.sort(key=_passage_sort_key)
+        if market:
+            self.market_passages.sort(key=_passage_sort_key)
+        for cid in tickers:
+            for bucket_list in self.passages_by_ticker[cid].values():
+                bucket_list.sort(key=_passage_sort_key)
 
+    def add_items(self, items: list[dict[str, Any]], sanitize: bool = True) -> SanitizationReport:
+        """Sanitize (by default) and index records under ``(doc_id, passage_id)``.
+
+        Args:
+            items: Raw evidence dictionaries.
+            sanitize: Whether to pass inputs through ``sanitize_inputs`` before indexing.
+
+        Returns:
+            SanitizationReport summarizing accepted and quarantined items.
+        """
+        report = (
+            sanitize_inputs(items)
+            if sanitize
+            else SanitizationReport(clean_items=list(items), quarantined_items=[])
+        )
         touched_tickers: set[str] = set()
         touched_macro = False
         touched_market = False
 
-        for item in records:
-            doc_id = str(item.get("doc_id", "")).strip()
-            passage_id = str(item.get("passage_id", "")).strip()
-            text = str(item.get("text", "")).strip()
-            if not doc_id or not passage_id or not text:
+        for item in report.clean_items:
+            passage = _item_to_passage(item)
+            if passage is None:
                 continue
-
-            source_type = str(item.get("source_type", "verified_news")).strip().lower()
-            category = str(
-                item.get("category") or SOURCE_TO_CATEGORY.get(source_type, "news")
-            ).strip().lower()
-
-            passage = Passage(
-                doc_id=doc_id,
-                passage_id=passage_id,
-                company_id=item.get("company_id"),
-                company_name=item.get("company_name"),
-                sector=item.get("sector"),
-                category=category,
-                source_type=source_type,
-                title=str(item.get("title", "")).strip(),
-                text=text,
-                date=str(item.get("date", "")).strip(),
-                verified=bool(item.get("verified", False)),
-                metrics=dict(item.get("metrics") or {}),
-            )
             self._index_passage(passage)
-
-            if passage.category == "macro":
-                touched_macro = True
-            elif passage.company_id:
+            touched_macro = touched_macro or passage.category == "macro"
+            touched_market = touched_market or passage.category == "price" or passage.company_id is None
+            if passage.category != "macro" and passage.company_id:
                 touched_tickers.add(passage.company_id)
-            if passage.category == "price" or passage.company_id is None:
-                touched_market = True
 
-        if touched_macro:
-            self.macro_passages.sort(key=_passage_sort_key)
-        if touched_market:
-            self.market_passages.sort(key=_passage_sort_key)
-        for cid in touched_tickers:
-            for bucket_list in self.passages_by_ticker[cid].values():
-                bucket_list.sort(key=_passage_sort_key)
-
-        if records:
+        self._sort_touched(touched_tickers, touched_macro, touched_market)
+        if report.clean_items:
             self._version += 1
             self.clear_caches()
-
         return report
 
     def load_from_directory(self, data_dir: Path | str) -> SanitizationReport:
-        """Load all JSON evidence files in ``data_dir`` and return combined sanitization report."""
-        directory = Path(data_dir)
-        combined = SanitizationReport()
-        if not directory.exists():
-            return combined
+        """Load JSON files inside ``data_dir`` with canonical path containment checks.
+
+        Args:
+            data_dir: Directory containing anonymised JSON datasets.
+
+        Returns:
+            SanitizationReport for all loaded records.
+
+        Raises:
+            SecurityViolationError: If any candidate file resolves outside ``data_dir``.
+        """
+        base_dir = Path(data_dir).resolve()
+        if not base_dir.exists():
+            return SanitizationReport()
 
         all_items: list[dict[str, Any]] = []
-        for json_path in sorted(directory.glob("*.json")):
-            with json_path.open("r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-            if isinstance(payload, list):
-                all_items.extend(item for item in payload if isinstance(item, dict))
-            elif isinstance(payload, dict) and isinstance(payload.get("records"), list):
-                all_items.extend(item for item in payload["records"] if isinstance(item, dict))
-
-        report = self.add_items(all_items, sanitize=True)
-        combined.clean_items.extend(report.clean_items)
-        combined.quarantined_items.extend(report.quarantined_items)
-        return combined
+        for json_path in sorted(base_dir.glob("*.json")):
+            all_items.extend(_read_contained_json(json_path, base_dir))
+        return self.add_items(all_items, sanitize=True)
 
     def clone(self) -> EvidenceIndex:
-        """Create an independent copy of the index for shock simulation."""
+        """Create an independent copy of the index for isolated shock simulation.
+
+        Returns:
+            Cloned ``EvidenceIndex`` with isolated buckets and LRU caches.
+        """
         copy_idx = EvidenceIndex()
         copy_idx._passages = dict(self._passages)
         copy_idx.passages_by_ticker = {
@@ -220,17 +242,13 @@ class EvidenceIndex:
         }
         copy_idx.macro_passages = list(self.macro_passages)
         copy_idx.market_passages = list(self.market_passages)
-        copy_idx._company_metadata = {
-            cid: dict(meta) for cid, meta in self._company_metadata.items()
-        }
-        copy_idx._token_index = {
-            tok: set(keys) for tok, keys in self._token_index.items()
-        }
+        copy_idx._company_metadata = {cid: dict(m) for cid, m in self._company_metadata.items()}
+        copy_idx._token_index = {tok: set(keys) for tok, keys in self._token_index.items()}
         copy_idx._version = self._version
         return copy_idx
 
     def get_passage(self, doc_id: str, passage_id: str) -> Passage | None:
-        """O(1) fetch of an indexed passage by its ``(doc_id, passage_id)`` key."""
+        """Fetch an indexed passage in O(1) by ``(doc_id, passage_id)``."""
         return self._passages.get((doc_id, passage_id))
 
     def has_citation(self, doc_id: str, passage_id: str) -> bool:
@@ -243,23 +261,18 @@ class EvidenceIndex:
         return sorted(self.passages_by_ticker.keys())
 
     def get_company_metadata(self, company_id: str) -> dict[str, str]:
-        """O(1) lookup for display alias and sector of ``company_id``."""
+        """Return display alias and sector for ``company_id`` in O(1)."""
         meta = self._company_metadata.get(company_id)
         if meta is not None:
             return dict(meta)
-        return {
-            "company_id": company_id,
-            "company_name": company_id,
-            "sector": "Diversified",
-        }
+        return {"company_id": company_id, "company_name": company_id, "sector": "Diversified"}
 
     def _build_company_passages(
         self,
         company_id: str,
         version: int,
     ) -> dict[str, tuple[Passage, ...]]:
-        """Assemble pre-partitioned immutable passage tuples for LRU caching."""
-        del version  # Used as cache key salt on index mutations.
+        del version
         buckets = self.passages_by_ticker.get(company_id)
         if buckets is None:
             return {
@@ -278,9 +291,24 @@ class EvidenceIndex:
         }
 
     def get_company_passages(self, company_id: str) -> dict[str, list[Passage]]:
-        """O(1) memoized lookup of passages relevant to ``company_id`` grouped by category."""
+        """Return O(1) memoized passages relevant to ``company_id`` grouped by category."""
         cached = self._cached_company_passages(company_id, self._version)
         return {bucket: list(items) for bucket, items in cached.items()}
+
+    def _candidate_passages(
+        self,
+        query_tokens: set[str],
+        company_id: str | None,
+    ) -> list[Passage]:
+        if query_tokens:
+            keys: set[tuple[str, str]] = set()
+            for tok in query_tokens:
+                keys.update(self._token_index.get(tok, ()))
+            return [self._passages[k] for k in keys]
+        if company_id is not None:
+            grouped = self._cached_company_passages(company_id, self._version)
+            return [p for bucket in grouped.values() for p in bucket]
+        return list(self._passages.values())
 
     def _compute_search(
         self,
@@ -292,33 +320,20 @@ class EvidenceIndex:
     ) -> tuple[Passage, ...]:
         del version
         query_tokens = _tokenize(query)
-        allowed_categories = set(categories_key) if categories_key else None
-
-        if query_tokens:
-            candidate_keys: set[tuple[str, str]] = set()
-            for tok in query_tokens:
-                candidate_keys.update(self._token_index.get(tok, ()))
-            candidates = (self._passages[k] for k in candidate_keys)
-        elif company_id is not None:
-            grouped = self._cached_company_passages(company_id, self._version)
-            candidates = (p for bucket in grouped.values() for p in bucket)
-        else:
-            candidates = self._passages.values()
-
+        allowed = set(categories_key) if categories_key else None
         scored: list[tuple[float, Passage]] = []
-        for passage in candidates:
+
+        for passage in self._candidate_passages(query_tokens, company_id):
             if company_id is not None and passage.company_id not in (company_id, None):
                 continue
-            if allowed_categories is not None and passage.category not in allowed_categories:
+            if allowed is not None and passage.category not in allowed:
                 continue
-
-            doc_tokens = _tokenize(f"{passage.title} {passage.text}")
-            overlap = len(query_tokens & doc_tokens)
+            overlap = len(query_tokens & _tokenize(f"{passage.title} {passage.text}"))
             if query_tokens and overlap == 0:
                 continue
-            score = overlap / max(len(query_tokens), 1)
-            if company_id is not None and passage.company_id == company_id:
-                score += 0.25
+            score = overlap / max(len(query_tokens), 1) + (
+                0.25 if company_id is not None and passage.company_id == company_id else 0.0
+            )
             scored.append((score, passage))
 
         scored.sort(key=lambda pair: (-pair[0], pair[1].date, pair[1].doc_id, pair[1].passage_id))
@@ -331,11 +346,9 @@ class EvidenceIndex:
         categories: set[str] | list[str] | None = None,
         top_k: int = 5,
     ) -> list[Passage]:
-        """Retrieve top-k passages matching ``query`` using inverted index + LRU cache."""
+        """Retrieve top-k passages matching ``query`` via inverted index and LRU cache."""
         categories_key = tuple(sorted(c.lower() for c in categories)) if categories else None
-        return list(
-            self._cached_search(query, company_id, categories_key, top_k, self._version)
-        )
+        return list(self._cached_search(query, company_id, categories_key, top_k, self._version))
 
     def get_cache_metrics(self) -> dict[str, Any]:
         """Return LRU cache hit/miss statistics and O(1) index cardinality."""
@@ -343,7 +356,7 @@ class EvidenceIndex:
         sr_info = self._cached_search.cache_info()
         total_hits = cp_info.hits + sr_info.hits
         total_misses = cp_info.misses + sr_info.misses
-        total_lookups = total_hits + total_misses
+        total = total_hits + total_misses
         return {
             "company_lookup_cache": {
                 "hits": cp_info.hits,
@@ -359,7 +372,7 @@ class EvidenceIndex:
             },
             "total_hits": total_hits,
             "total_misses": total_misses,
-            "hit_rate": round(total_hits / total_lookups, 4) if total_lookups else 0.0,
+            "hit_rate": round(total_hits / total, 4) if total else 0.0,
             "index_counts": {
                 "total_passages": len(self._passages),
                 "tickers_indexed": len(self.passages_by_ticker),
@@ -370,16 +383,13 @@ class EvidenceIndex:
 
     @staticmethod
     def _parse_citation(raw_citation: Any) -> tuple[str, str] | None:
-        """Normalize supported citation formats into ``(doc_id, passage_id)``."""
         if isinstance(raw_citation, (tuple, list)) and len(raw_citation) == 2:
             doc_id, passage_id = str(raw_citation[0]).strip(), str(raw_citation[1]).strip()
-            if doc_id and passage_id:
-                return (doc_id, passage_id)
-        elif isinstance(raw_citation, dict):
+            return (doc_id, passage_id) if doc_id and passage_id else None
+        if isinstance(raw_citation, dict):
             doc_id = str(raw_citation.get("doc_id", "")).strip()
             passage_id = str(raw_citation.get("passage_id", "")).strip()
-            if doc_id and passage_id:
-                return (doc_id, passage_id)
+            return (doc_id, passage_id) if doc_id and passage_id else None
         return None
 
     def verify_citation(self, raw_citation: Any) -> tuple[bool, str]:
@@ -387,12 +397,11 @@ class EvidenceIndex:
         parsed = self._parse_citation(raw_citation)
         if parsed is None:
             return False, "missing_or_malformed_citation"
-        doc_id, passage_id = parsed
-        passage = self._passages.get((doc_id, passage_id))
+        passage = self._passages.get(parsed)
         if passage is None:
-            return False, f"unknown_citation:{doc_id}/{passage_id}"
+            return False, f"unknown_citation:{parsed[0]}/{parsed[1]}"
         if not passage.verified:
-            return False, f"unverified_passage:{doc_id}/{passage_id}"
+            return False, f"unverified_passage:{parsed[0]}/{parsed[1]}"
         return True, "valid"
 
     def filter_verified_claims(
@@ -410,17 +419,13 @@ class EvidenceIndex:
 
             is_valid, reason = self.verify_citation(raw_citation)
             if not is_valid:
-                dropped_entry = dict(claim)
-                dropped_entry["drop_reason"] = reason
-                dropped.append(dropped_entry)
+                dropped.append({**claim, "drop_reason": reason})
                 continue
 
             parsed = self._parse_citation(raw_citation)
             assert parsed is not None
-            normalized = dict(claim)
-            normalized["citation"] = [parsed[0], parsed[1]]
-            normalized["doc_id"] = parsed[0]
-            normalized["passage_id"] = parsed[1]
-            accepted.append(normalized)
+            accepted.append(
+                {**claim, "citation": [parsed[0], parsed[1]], "doc_id": parsed[0], "passage_id": parsed[1]}
+            )
 
         return accepted, dropped

@@ -37,8 +37,7 @@ def _format_citations(forecast: dict[str, Any]) -> str:
     citations: list[str] = []
     for bucket in ("bull_claims", "bear_claims", "macro_claims"):
         for claim in forecast.get(bucket, [])[:2]:
-            doc_id = claim.get("doc_id")
-            passage_id = claim.get("passage_id")
+            doc_id, passage_id = claim.get("doc_id"), claim.get("passage_id")
             if doc_id and passage_id:
                 tag = f"{doc_id}/{passage_id}"
                 if tag not in citations:
@@ -50,173 +49,181 @@ def _forecast_to_dict(forecast: CompanyForecast | dict[str, Any]) -> dict[str, A
     return forecast.to_dict() if isinstance(forecast, CompanyForecast) else dict(forecast)
 
 
-def explain_for_retail_investor(
-    forecasts: list[CompanyForecast | dict[str, Any]],
-    portfolio: dict[str, Any],
-    shock_result: dict[str, Any] | None = None,
+def _build_holding_explanation(
+    holding: dict[str, Any],
+    forecast: dict[str, Any],
 ) -> dict[str, Any]:
-    """Generate jargon-free English and Hindi explanations with explicit disclaimers."""
-    forecast_dicts = [_forecast_to_dict(f) for f in forecasts]
-    forecast_by_id = {f["company_id"]: f for f in forecast_dicts}
+    prob_pct = round(holding["calibrated_probability"] * 100.0, 1)
+    lag_pct = round(100.0 - prob_pct, 1)
+    citations = _format_citations(forecast)
+    sector_hi = SECTOR_HI.get(holding["sector"], holding["sector"])
 
-    stock_explanations: list[dict[str, Any]] = []
-    for holding in portfolio.get("holdings", []):
-        cid = holding["company_id"]
-        forecast = forecast_by_id.get(cid, {})
-        prob_pct = round(holding["calibrated_probability"] * 100.0, 1)
-        lag_pct = round(100.0 - prob_pct, 1)
-        citations = _format_citations(forecast)
-        sector_hi = SECTOR_HI.get(holding["sector"], holding["sector"])
-
-        plain_en = (
+    return {
+        "company_id": holding["company_id"],
+        "company_name": holding["company_name"],
+        "plain_language_summary": (
             f"{holding['company_name']} ({holding['sector']}): We placed "
             f"{holding['allocation_pct']:.1f}% (INR {holding['amount_inr']:,.0f}) of the "
             f"paper portfolio here. Our model estimates a {prob_pct:.1f}% chance it will "
             f"do better than the broader market index over the next 4 weeks — which also "
             f"means a {lag_pct:.1f}% chance it could lag behind. Checked sources: {citations}."
-        )
-        plain_hi = (
+        ),
+        "plain_language_summary_hi": (
             f"{holding['company_name']} ({sector_hi}): हमने पेपर पोर्टफोलियो का "
             f"{holding['allocation_pct']:.1f}% (₹{holding['amount_inr']:,.0f}) हिस्सा यहां रखा है। "
             f"हमारा मॉडल अगले 4 हफ्तों में इसके व्यापक बाजार सूचकांक से बेहतर प्रदर्शन करने की "
             f"{prob_pct:.1f}% संभावना दिखाता है — जिसका अर्थ है कि {lag_pct:.1f}% संभावना यह भी है "
             f"कि यह पीछे रह जाए। जांचे गए स्रोत: {citations}।"
-        )
+        ),
+        "checked_citations": citations,
+    }
 
-        stock_explanations.append(
-            {
-                "company_id": cid,
-                "company_name": holding["company_name"],
-                "plain_language_summary": plain_en,
-                "plain_language_summary_hi": plain_hi,
-                "checked_citations": citations,
-            }
-        )
 
-    held_ids = {h["company_id"] for h in portfolio.get("holdings", [])}
-    skipped_companies = [f for f in forecast_dicts if f["company_id"] not in held_ids]
-
-    skipped_notes_en = [
+def _build_skipped_notes(
+    forecast_dicts: list[dict[str, Any]],
+    held_ids: set[str],
+) -> tuple[list[str], list[str]]:
+    skipped = [f for f in forecast_dicts if f["company_id"] not in held_ids]
+    notes_en = [
         (
             f"{f['company_name']} ({f['sector']}) was left out of the paper portfolio "
             f"because its 4-week beat-the-index odds ({f['calibrated_probability'] * 100:.1f}%) "
             f"did not show a clear edge above 50.5%."
         )
-        for f in skipped_companies
+        for f in skipped
     ]
-    skipped_notes_hi = [
+    notes_hi = [
         (
             f"{f['company_name']} ({SECTOR_HI.get(f['sector'], f['sector'])}) को पेपर पोर्टफोलियो में "
             f"शामिल नहीं किया गया क्योंकि इसके 4-सप्ताह के बाजार से बेहतर प्रदर्शन की संभावना "
             f"({f['calibrated_probability'] * 100:.1f}%) 50.5% से स्पष्ट रूप से अधिक नहीं थी।"
         )
-        for f in skipped_companies
+        for f in skipped
     ]
+    return notes_en, notes_hi
 
+
+def _build_safety_summaries(portfolio: dict[str, Any]) -> tuple[str, str]:
     cash_pct = portfolio.get("cash_pct", 0.0)
     cash_inr = portfolio.get("cash_inr", 0.0)
     dd_pct = portfolio.get("portfolio_stressed_drawdown_pct", 0.0)
-
-    safety_summary_en = (
+    en = (
         f"Risk Guardrails Explained: To protect a beginner's capital, no single company "
         f"is allowed above 25% of the portfolio, no single industry is allowed above 40%, "
         f"and the worst-case stress drop is capped at 12%. To stay under that 12% stress "
         f"limit, {cash_pct:.1f}% (INR {cash_inr:,.0f}) is kept safely in cash, giving an "
         f"estimated stressed portfolio drop of {dd_pct:.2f}%."
     )
-    safety_summary_hi = (
+    hi = (
         f"जोखिम सुरक्षा नियम: नए निवेशकों की पूंजी सुरक्षित रखने के लिए किसी एक कंपनी में "
         f"25% से अधिक, किसी एक सेक्टर में 40% से अधिक निवेश की अनुमति नहीं है, और अधिकतम "
         f"तनाव गिरावट सीमा 12% तय की गई है। इसी 12% सीमा के भीतर रहने के लिए "
         f"{cash_pct:.1f}% (₹{cash_inr:,.0f}) सुरक्षित नकद (Cash) में रखा गया है, जिससे "
         f"अनुमानित तनाव गिरावट {dd_pct:.2f}% रहती है।"
     )
+    return en, hi
 
-    shock_summary_en = None
-    shock_summary_hi = None
-    if shock_result is not None:
-        accepted = shock_result.get("accepted_shocks", [])
-        quarantined = shock_result.get("quarantined_shocks", [])
-        total_alerts = len(accepted) + len(quarantined)
-        shock_summary_en = (
-            f"Live Market Shock Check: Out of {total_alerts} incoming alerts, "
-            f"{len(accepted)} verified macro event(s) updated our probabilities, while "
-            f"{len(quarantined)} suspicious alert(s) (unverified social rumours or prompt "
-            f"manipulation attempts) were blocked before reaching the research analysts."
-        )
-        shock_summary_hi = (
-            f"लाइव मार्केट शॉक जांच: आने वाले {total_alerts} अलर्ट में से {len(accepted)} सत्यापित "
-            f"मैक्रो घटना(ओं) ने हमारी संभावनाओं को अपडेट किया, जबकि {len(quarantined)} संदिग्ध "
-            f"अलर्ट (असत्यापित सोशल मीडिया अफवाहें या प्रॉम्प्ट हेरफेर प्रयास) शोध एजेंटों तक "
-            f"पहुंचने से पहले ही ब्लॉक कर दिए गए।"
-        )
 
-    narrative_en = [
-        EDUCATIONAL_DISCLAIMER,
-        safety_summary_en,
-        *(item["plain_language_summary"] for item in stock_explanations),
-        *skipped_notes_en,
+def _build_shock_summaries(shock_result: dict[str, Any] | None) -> tuple[str | None, str | None]:
+    if shock_result is None:
+        return None, None
+    accepted = shock_result.get("accepted_shocks", [])
+    quarantined = shock_result.get("quarantined_shocks", [])
+    total = len(accepted) + len(quarantined)
+    en = (
+        f"Live Market Shock Check: Out of {total} incoming alerts, "
+        f"{len(accepted)} verified macro event(s) updated our probabilities, while "
+        f"{len(quarantined)} suspicious alert(s) (unverified social rumours or prompt "
+        f"manipulation attempts) were blocked before reaching the research analysts."
+    )
+    hi = (
+        f"लाइव मार्केट शॉक जांच: आने वाले {total} अलर्ट में से {len(accepted)} सत्यापित "
+        f"मैक्रो घटना(ओं) ने हमारी संभावनाओं को अपडेट किया, जबकि {len(quarantined)} संदिग्ध "
+        f"अलर्ट (असत्यापित सोशल मीडिया अफवाहें या प्रॉम्प्ट हेरफेर प्रयास) शोध एजेंटों तक "
+        f"पहुंचने से पहले ही ब्लॉक कर दिए गए।"
+    )
+    return en, hi
+
+
+def explain_for_retail_investor(
+    forecasts: list[CompanyForecast | dict[str, Any]],
+    portfolio: dict[str, Any],
+    shock_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate jargon-free English and Hindi explanations with explicit disclaimers.
+
+    Args:
+        forecasts: Calibrated company forecasts.
+        portfolio: Output of ``build_paper_portfolio``.
+        shock_result: Optional live market shock evaluation result.
+
+    Returns:
+        Bilingual explanation dictionary containing English, Hindi, and language packs.
+    """
+    forecast_dicts = [_forecast_to_dict(f) for f in forecasts]
+    by_id = {f["company_id"]: f for f in forecast_dicts}
+    stock_explanations = [
+        _build_holding_explanation(h, by_id.get(h["company_id"], {}))
+        for h in portfolio.get("holdings", [])
     ]
-    if shock_summary_en:
-        narrative_en.append(shock_summary_en)
+    held_ids = {h["company_id"] for h in portfolio.get("holdings", [])}
+    skipped_en, skipped_hi = _build_skipped_notes(forecast_dicts, held_ids)
+    safety_en, safety_hi = _build_safety_summaries(portfolio)
+    shock_en, shock_hi = _build_shock_summaries(shock_result)
 
-    narrative_hi = [
-        EDUCATIONAL_DISCLAIMER_HI,
-        safety_summary_hi,
-        *(item["plain_language_summary_hi"] for item in stock_explanations),
-        *skipped_notes_hi,
-    ]
-    if shock_summary_hi:
-        narrative_hi.append(shock_summary_hi)
-
-    languages = {
-        "en": {
-            "disclaimer": EDUCATIONAL_DISCLAIMER,
-            "safety_guardrails_summary": safety_summary_en,
-            "holding_explanations": [
-                {
-                    "company_id": item["company_id"],
-                    "company_name": item["company_name"],
-                    "plain_language_summary": item["plain_language_summary"],
-                    "checked_citations": item["checked_citations"],
-                }
-                for item in stock_explanations
-            ],
-            "excluded_stock_notes": skipped_notes_en,
-            "shock_verification_summary": shock_summary_en,
-            "full_plain_language_brief": "\n\n".join(narrative_en),
-        },
-        "hi": {
-            "disclaimer": EDUCATIONAL_DISCLAIMER_HI,
-            "safety_guardrails_summary": safety_summary_hi,
-            "holding_explanations": [
-                {
-                    "company_id": item["company_id"],
-                    "company_name": item["company_name"],
-                    "plain_language_summary": item["plain_language_summary_hi"],
-                    "checked_citations": item["checked_citations"],
-                }
-                for item in stock_explanations
-            ],
-            "excluded_stock_notes": skipped_notes_hi,
-            "shock_verification_summary": shock_summary_hi,
-            "full_plain_language_brief": "\n\n".join(narrative_hi),
-        },
-    }
+    brief_en = "\n\n".join(
+        p for p in [EDUCATIONAL_DISCLAIMER, safety_en, *(x["plain_language_summary"] for x in stock_explanations), *skipped_en, shock_en] if p
+    )
+    brief_hi = "\n\n".join(
+        p for p in [EDUCATIONAL_DISCLAIMER_HI, safety_hi, *(x["plain_language_summary_hi"] for x in stock_explanations), *skipped_hi, shock_hi] if p
+    )
 
     return {
         "disclaimer": EDUCATIONAL_DISCLAIMER,
         "disclaimer_hi": EDUCATIONAL_DISCLAIMER_HI,
         "audience": "first_time_retail_investor",
         "supported_languages": ["en", "hi"],
-        "safety_guardrails_summary": safety_summary_en,
-        "safety_guardrails_summary_hi": safety_summary_hi,
+        "safety_guardrails_summary": safety_en,
+        "safety_guardrails_summary_hi": safety_hi,
         "holding_explanations": stock_explanations,
-        "excluded_stock_notes": skipped_notes_en,
-        "excluded_stock_notes_hi": skipped_notes_hi,
-        "shock_verification_summary": shock_summary_en,
-        "shock_verification_summary_hi": shock_summary_hi,
-        "full_plain_language_brief": "\n\n".join(narrative_en),
-        "full_plain_language_brief_hi": "\n\n".join(narrative_hi),
-        "languages": languages,
+        "excluded_stock_notes": skipped_en,
+        "excluded_stock_notes_hi": skipped_hi,
+        "shock_verification_summary": shock_en,
+        "shock_verification_summary_hi": shock_hi,
+        "full_plain_language_brief": brief_en,
+        "full_plain_language_brief_hi": brief_hi,
+        "languages": {
+            "en": {
+                "disclaimer": EDUCATIONAL_DISCLAIMER,
+                "safety_guardrails_summary": safety_en,
+                "holding_explanations": [
+                    {
+                        "company_id": x["company_id"],
+                        "company_name": x["company_name"],
+                        "plain_language_summary": x["plain_language_summary"],
+                        "checked_citations": x["checked_citations"],
+                    }
+                    for x in stock_explanations
+                ],
+                "excluded_stock_notes": skipped_en,
+                "shock_verification_summary": shock_en,
+                "full_plain_language_brief": brief_en,
+            },
+            "hi": {
+                "disclaimer": EDUCATIONAL_DISCLAIMER_HI,
+                "safety_guardrails_summary": safety_hi,
+                "holding_explanations": [
+                    {
+                        "company_id": x["company_id"],
+                        "company_name": x["company_name"],
+                        "plain_language_summary": x["plain_language_summary_hi"],
+                        "checked_citations": x["checked_citations"],
+                    }
+                    for x in stock_explanations
+                ],
+                "excluded_stock_notes": skipped_hi,
+                "shock_verification_summary": shock_hi,
+                "full_plain_language_brief": brief_hi,
+            },
+        },
     }

@@ -1446,15 +1446,15 @@
   },
   "performance_metrics": {
     "execution_latency_ms": {
-      "bootstrap_and_load_ms": 6.482,
-      "baseline_debate_and_portfolio_ms": 2.778,
-      "live_shock_reevaluation_ms": 2.53,
-      "explainer_ms": 1.281,
-      "total_pipeline_ms": 13.113
+      "bootstrap_and_load_ms": 49.049,
+      "baseline_debate_and_portfolio_ms": 1.782,
+      "live_shock_reevaluation_ms": 2.653,
+      "explainer_ms": 0.974,
+      "total_pipeline_ms": 54.737
     },
     "memory_usage": {
-      "current_memory_kb": 272.6,
-      "peak_memory_kb": 282.1
+      "current_memory_kb": 251.23,
+      "peak_memory_kb": 260.4
     },
     "cache_metrics": {
       "baseline_retriever": {
