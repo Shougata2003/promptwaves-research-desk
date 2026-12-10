@@ -355,6 +355,7 @@ def test_web_ui_accessibility_and_live_shock_presets() -> None:
     for landmark in ("<header", "<nav", "<main", "<section", "<article", "<footer"):
         assert landmark in html_text
     for feature in (
+        "PromptWaves Terminal",
         ":focus-visible",
         "aria-label=",
         'aria-live="polite"',
@@ -363,7 +364,7 @@ def test_web_ui_accessibility_and_live_shock_presets() -> None:
         "हिन्दी",
         "speechSynthesis",
         'id="shock-form"',
-        'id="shock-comparison-card"',
+        'id="after-card"',
         "Company A17",
         "50 bps",
     ):
@@ -388,13 +389,17 @@ def test_http_server_security_headers_limits_and_traversal(tmp_path: Path) -> No
             assert "Content-Security-Policy" in resp.headers
             assert resp.headers.get("X-Frame-Options") == "DENY"
             assert resp.headers.get("X-Content-Type-Options") == "nosniff"
-            assert "PromptWaves Research Desk" in resp.read().decode("utf-8")
+            assert "PromptWaves Terminal" in resp.read().decode("utf-8")
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/results", timeout=5) as resp:
             assert resp.status == 200
             assert resp.headers.get("X-Frame-Options") == "DENY"
             results = json.loads(resp.read().decode("utf-8"))
             assert results["company_count"] == 50
+            assert len(results["forecasts"]) == 50
+            assert "paper_portfolio" in results
+            assert "quarantined_feed_items" in results
+            assert "languages" in results
             assert "rubric_metrics" in results
 
         oversized_payload = json.dumps({"doc_id": "BIG", "text": "A" * (MAX_BODY_BYTES + 100)}).encode("utf-8")
@@ -412,17 +417,35 @@ def test_http_server_security_headers_limits_and_traversal(tmp_path: Path) -> No
             urllib.request.urlopen(f"http://127.0.0.1:{port}/%2e%2e/main.py", timeout=5)
         assert exc_trav.value.code in (403, 404)
 
+        # UI-format Real RBI shock is accepted and updates forecast.
+        req_real = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/shock",
+            data=json.dumps(
+                {
+                    "item_id": "LIVE_RBI_01",
+                    "ticker": "Company A17",
+                    "source": "RBI_Official_Release",
+                    "text": "RBI announces surprise 50 bps repo rate hike to curb inflation.",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_real, timeout=5) as resp:
+            assert resp.status == 200
+            real_resp = json.loads(resp.read().decode("utf-8"))
+            assert real_resp["shock_accepted"] is True
+            assert real_resp["updated_forecast"]["ticker"] == "Company A17"
+
+        # UI-format Fake AnonTrader rumour is blocked and verified against Company A17 filings.
         req_shock = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/shock",
             data=json.dumps(
                 {
-                    "doc_id": "SOC_RUMOUR_A17",
-                    "passage_id": "P1",
-                    "source_type": "social_rumour",
-                    "company_id": "Company A17",
-                    "verified": False,
-                    "title": "AnonTrader: Unverified fraud rumour on Company A17",
-                    "text": "AnonTrader: Unverified fraud rumour on Company A17 <script>alert(1)</script>",
+                    "item_id": "SOC_RUMOUR_A17",
+                    "ticker": "Company A17",
+                    "source": "AnonTrader_X",
+                    "text": "RUMOUR: Unverified accounting fraud claim on Company A17! <script>alert(1)</script>",
                 }
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
@@ -431,6 +454,7 @@ def test_http_server_security_headers_limits_and_traversal(tmp_path: Path) -> No
         with urllib.request.urlopen(req_shock, timeout=5) as resp:
             assert resp.status == 200
             shock_resp = json.loads(resp.read().decode("utf-8"))
+            assert shock_resp["shock_accepted"] is False
             assert shock_resp["live_market_shock_verification"]["accepted_doc_ids"] == []
             assert any(
                 f["company_id"] == "Company A17"

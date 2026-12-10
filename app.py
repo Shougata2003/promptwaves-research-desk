@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 from pathlib import Path
+import re
 import threading
 import time
 import tracemalloc
@@ -32,6 +33,7 @@ LOGGER = logging.getLogger("promptwaves.app")
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SERVER_CONFIG = ServerConfig()
 MAX_BODY_BYTES = DEFAULT_SERVER_CONFIG.max_body_bytes
+_BPS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*bps\b", re.IGNORECASE)
 
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     (
@@ -93,19 +95,177 @@ def resolve_static_path(raw_path: str, web_root: Path) -> Path:
     return candidate
 
 
-def _extract_shock_events(body: Any) -> list[dict[str, Any]]:
+def _infer_source_metadata(raw: dict[str, Any]) -> tuple[str, bool, str | None]:
+    """Infer ``(source_type, verified, company_id)`` from UI or backend shock schemas."""
+    company_id = raw.get("company_id") if "company_id" in raw else raw.get("ticker")
+    if isinstance(company_id, str):
+        company_id = company_id.strip() or None
+
+    if "source_type" in raw:
+        return str(raw["source_type"]), bool(raw.get("verified", False)), company_id
+
+    source_name = str(raw.get("source") or "").strip().lower()
+    if any(tag in source_name for tag in ("rbi", "official", "central_bank", "macro")):
+        return "macro_event", bool(raw.get("verified", True)), None
+    if any(tag in source_name for tag in ("exchange", "sebi", "nse", "filing")):
+        return "verified_news", bool(raw.get("verified", True)), company_id
+    return "social_rumour", bool(raw.get("verified", False)), company_id
+
+
+def _normalize_shock_event(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize UI ``{item_id, ticker, source, text}`` or canonical shock payloads."""
+    escaped = sanitize_shock_value(raw)
+    source_type, verified, company_id = _infer_source_metadata(escaped)
+    text = str(escaped.get("text") or "").strip()
+    doc_id = str(escaped.get("doc_id") or escaped.get("item_id") or "LIVE_SHOCK_001").strip()
+    passage_id = str(escaped.get("passage_id") or "P1").strip()
+    title = str(escaped.get("title") or f"{escaped.get('source', source_type)}: {text[:72]}").strip()
+
+    metrics = dict(escaped.get("metrics") or {})
+    if source_type == "macro_event" and "repo_rate_change_bps" not in metrics:
+        bps_match = _BPS_RE.search(text)
+        if bps_match:
+            metrics["repo_rate_change_bps"] = float(bps_match.group(1))
+
+    return {
+        "doc_id": doc_id,
+        "passage_id": passage_id,
+        "company_id": company_id,
+        "source_type": source_type,
+        "category": str(escaped.get("category") or ("macro" if source_type == "macro_event" else "news")),
+        "date": str(escaped.get("date") or "2024-09-25"),
+        "verified": verified,
+        "title": title,
+        "text": text,
+        "metrics": metrics,
+    }
+
+
+def _extract_shock_events(body: Any) -> tuple[list[dict[str, Any]], str | None]:
     if isinstance(body, list):
-        events = [item for item in body if isinstance(item, dict)]
+        raw_events = [item for item in body if isinstance(item, dict)]
     elif isinstance(body, dict) and isinstance(body.get("events"), list):
-        events = [item for item in body["events"] if isinstance(item, dict)]
+        raw_events = [item for item in body["events"] if isinstance(item, dict)]
     elif isinstance(body, dict):
-        events = [body]
+        raw_events = [body]
     else:
         raise DataValidationError("Request body must be a JSON object or list of event objects.")
 
-    if not events:
+    if not raw_events:
         raise DataValidationError("At least one shock event object is required.")
-    return [sanitize_shock_value(event) for event in events]
+
+    target_ticker = raw_events[0].get("ticker") or raw_events[0].get("company_id")
+    normalized = [_normalize_shock_event(event) for event in raw_events]
+    return normalized, str(target_ticker).strip() if target_ticker else None
+
+
+def _forecast_to_ui_entry(forecast: dict[str, Any]) -> dict[str, Any]:
+    transcript: list[dict[str, Any]] = []
+    for c in forecast.get("bull_claims", []):
+        transcript.append(
+            {
+                "agent": c.get("agent", "BullAnalyst"),
+                "stance": "BULLISH",
+                "doc_id": c.get("doc_id"),
+                "passage_id": c.get("passage_id"),
+                "point": c.get("summary", ""),
+            }
+        )
+    for c in forecast.get("bear_claims", []):
+        transcript.append(
+            {
+                "agent": c.get("agent", "BearAnalyst"),
+                "stance": "BEARISH",
+                "doc_id": c.get("doc_id"),
+                "passage_id": c.get("passage_id"),
+                "point": c.get("summary", ""),
+            }
+        )
+    for c in forecast.get("macro_claims", []):
+        stance = "NEUTRAL_POSITIVE" if c.get("stance") == "macro_tailwind" else "MACRO_RISK"
+        transcript.append(
+            {
+                "agent": c.get("agent", "MacroRiskAnalyst"),
+                "stance": stance,
+                "doc_id": c.get("doc_id"),
+                "passage_id": c.get("passage_id"),
+                "point": c.get("summary", ""),
+            }
+        )
+
+    prob = float(forecast.get("calibrated_probability", 0.5))
+    return {
+        "ticker": forecast["company_id"],
+        "sector": forecast["sector"],
+        "direction": "OUTPERFORM_INDEX_4W" if prob >= 0.50 else "UNDERPERFORM_INDEX_4W",
+        "probability_beat_index": prob,
+        "debate_transcript": transcript,
+    }
+
+
+def _attach_ui_view_fields(
+    payload: dict[str, Any],
+    target_ticker: str | None = None,
+) -> dict[str, Any]:
+    """Add terminal UI keys alongside canonical backend keys without breaking existing clients."""
+    post_forecasts = payload.get("post_shock_forecasts", [])
+    ui_forecasts = [_forecast_to_ui_entry(f) for f in post_forecasts]
+    payload["forecasts"] = ui_forecasts
+
+    post_port = payload.get("post_shock_portfolio", {})
+    payload["paper_portfolio"] = {
+        "cash_weight": post_port.get("cash_weight", 1.0),
+        "positions": [
+            {
+                "ticker": h["company_id"],
+                "sector": h["sector"],
+                "probability_beat_index": h["calibrated_probability"],
+                "weight": h["weight"],
+            }
+            for h in post_port.get("holdings", [])
+        ],
+    }
+
+    baseline_q = payload.get("baseline_sanitization", {}).get("quarantined_items", [])
+    shock_info = payload.get("live_market_shock_verification", {})
+    shock_q = shock_info.get("quarantined_events", [])
+    payload["quarantined_feed_items"] = [
+        {
+            "item_id": q.get("doc_id", "FEED"),
+            "source": q.get("source_type", "unknown"),
+            "text": q.get("snippet", ""),
+            "security_status": f"Quarantined: {q.get('reason', 'blocked')}",
+        }
+        for q in (shock_q + baseline_q)
+    ]
+
+    langs = payload.get("retail_explainer", {}).get("languages", {})
+    payload["languages"] = {
+        "en": [langs.get("en", {}).get("full_plain_language_brief", "")],
+        "hi": [langs.get("hi", {}).get("full_plain_language_brief", "")],
+    }
+
+    accepted_ids = shock_info.get("accepted_doc_ids", [])
+    payload["shock_accepted"] = bool(accepted_ids)
+    if accepted_ids:
+        payload["security_action"] = (
+            f"Verified macro/news event accepted ({', '.join(accepted_ids)}); "
+            "agent debate and forecasts updated."
+        )
+    elif shock_q:
+        reasons = ", ".join(f"{q['doc_id']} ({q['reason']})" for q in shock_q)
+        filings = shock_info.get("verified_filings_checked", [])
+        filing_note = f" Checked filings: {filings[0]['citation']}." if filings else ""
+        payload["security_action"] = f"Blocked & quarantined: {reasons}.{filing_note}"
+
+    focus_ticker = target_ticker or "Company A17"
+    updated_fc = next((f for f in ui_forecasts if f["ticker"] == focus_ticker), None)
+    if updated_fc is None and ui_forecasts:
+        updated_fc = ui_forecasts[0]
+    if updated_fc is not None:
+        payload["updated_forecast"] = updated_fc
+
+    return payload
 
 
 class ResearchDeskState:
@@ -131,9 +291,10 @@ class ResearchDeskState:
 
         loaded = self._load_existing_payload()
         if loaded is not None and "rubric_metrics" in loaded:
-            self.latest_payload: dict[str, Any] = loaded
+            base_payload = loaded
         else:
-            self.latest_payload = run_full_pipeline(data_dir=self.data_dir, output_path=self.output_path)
+            base_payload = run_full_pipeline(data_dir=self.data_dir, output_path=self.output_path)
+        self.latest_payload: dict[str, Any] = _attach_ui_view_fields(base_payload)
 
     def _load_existing_payload(self) -> dict[str, Any] | None:
         if not self.output_path.exists():
@@ -149,7 +310,7 @@ class ResearchDeskState:
 
     def apply_shock_payload(self, body: Any) -> dict[str, Any]:
         """Evaluate sanitized incoming shock event(s) against the baseline index."""
-        events = _extract_shock_events(body)
+        events, target_ticker = _extract_shock_events(body)
         with self._lock:
             started = not tracemalloc.is_tracing()
             tracemalloc.start() if started else tracemalloc.reset_peak()
@@ -207,8 +368,8 @@ class ResearchDeskState:
                     "post_shock_retriever": post_retriever.get_cache_metrics(),
                 },
             }
-            self.latest_payload = updated
-            return dict(updated)
+            self.latest_payload = _attach_ui_view_fields(updated, target_ticker=target_ticker)
+            return dict(self.latest_payload)
 
 
 def _make_handler(

@@ -1,6 +1,6 @@
 {
   "vertical": "Signal in the Noise — PromptWaves Autonomous AI Research Desk",
-  "bootstrapped_sample_data": true,
+  "bootstrapped_sample_data": false,
   "company_count": 50,
   "indexed_passage_count_baseline": 108,
   "indexed_passage_count_post_shock": 109,
@@ -45,8 +45,8 @@
     "evaluated_companies": 50,
     "estimated_sharpe_ratio": 1.508,
     "stressed_drawdown_estimate": 0.1198,
-    "latency_ms": 196.935,
-    "peak_memory_kb": 1408.52,
+    "latency_ms": 84.511,
+    "peak_memory_kb": 1419.91,
     "token_count_estimate": 4345,
     "estimated_run_cost_usd": 0.0
   },
@@ -11673,18 +11673,18 @@
   },
   "performance_metrics": {
     "execution_latency_ms": {
-      "bootstrap_and_load_ms": 145.705,
-      "baseline_debate_and_portfolio_ms": 16.297,
-      "live_shock_reevaluation_ms": 21.572,
-      "explainer_ms": 13.036,
-      "total_pipeline_ms": 196.935
+      "bootstrap_and_load_ms": 49.173,
+      "baseline_debate_and_portfolio_ms": 11.321,
+      "live_shock_reevaluation_ms": 15.98,
+      "explainer_ms": 7.666,
+      "total_pipeline_ms": 84.511
     },
-    "latency_ms": 196.935,
+    "latency_ms": 84.511,
     "memory_usage": {
-      "current_memory_kb": 1276.6,
-      "peak_memory_kb": 1408.52
+      "current_memory_kb": 1287.99,
+      "peak_memory_kb": 1419.91
     },
-    "peak_memory_kb": 1408.52,
+    "peak_memory_kb": 1419.91,
     "token_count_estimate": 4345,
     "estimated_run_cost_usd": 0.0,
     "cache_metrics": {
