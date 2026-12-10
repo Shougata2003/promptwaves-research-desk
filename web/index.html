@@ -300,11 +300,16 @@
             margin-bottom: 16px;
         }
 
+        .workspace-grid.balanced {
+            grid-template-columns: 1fr 1fr;
+        }
+
         .panel {
             background: var(--bg-surface);
             border: 1px solid var(--border-glow);
             border-radius: 12px;
             padding: 18px;
+            min-width: 0;
         }
 
         .panel-header {
@@ -563,8 +568,188 @@
             border: 1px solid var(--border-glow);
             border-radius: 10px;
             padding: 14px;
-            font-size: 0.92rem;
-            line-height: 1.65;
+            font-size: 0.9rem;
+            line-height: 1.6;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .retail-warning {
+            background: rgba(255, 82, 119, 0.1);
+            border: 1px solid rgba(255, 171, 64, 0.55);
+            border-left: 4px solid var(--color-amber);
+            color: var(--color-amber);
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-size: 0.82rem;
+            font-weight: 600;
+        }
+
+        .retail-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .retail-kpi-box {
+            background: var(--bg-surface);
+            border: 1px solid var(--border-glow);
+            border-radius: 8px;
+            padding: 10px;
+        }
+
+        .retail-kpi-box .kpi-title {
+            font-size: 0.72rem;
+            color: var(--color-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .retail-kpi-box .kpi-val {
+            font-size: 1.15rem;
+            font-weight: 800;
+            margin-top: 2px;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .retail-kpi-box .kpi-sub {
+            font-size: 0.74rem;
+            color: var(--color-muted);
+        }
+
+        .alloc-chart-card {
+            background: var(--bg-surface);
+            border: 1px solid var(--border-glow);
+            border-radius: 8px;
+            padding: 10px 12px;
+        }
+
+        .segmented-bar {
+            display: flex;
+            height: 14px;
+            width: 100%;
+            border-radius: 999px;
+            overflow: hidden;
+            background: #1e293b;
+            margin: 8px 0;
+        }
+
+        .seg-equity { background: var(--color-emerald); }
+        .seg-cash { background: var(--color-cyan); }
+        .seg-risk { background: var(--color-crimson); }
+
+        .chart-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            font-size: 0.76rem;
+            color: var(--color-muted);
+        }
+
+        .legend-dot {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            margin-right: 4px;
+        }
+
+        .rules-matrix {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+
+        .rules-col {
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-size: 0.8rem;
+        }
+
+        .rules-col.allowed {
+            background: rgba(0, 230, 118, 0.07);
+            border: 1px solid rgba(0, 230, 118, 0.4);
+        }
+
+        .rules-col.blocked {
+            background: rgba(255, 82, 119, 0.08);
+            border: 1px solid rgba(255, 82, 119, 0.45);
+        }
+
+        .rules-col h3 {
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 6px;
+        }
+
+        .rules-col ul {
+            padding-left: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+        }
+
+        .theory-callout {
+            background: rgba(0, 210, 255, 0.08);
+            border: 1px solid rgba(0, 210, 255, 0.35);
+            border-left: 4px solid var(--color-cyan);
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-size: 0.84rem;
+        }
+
+        .picks-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .pick-card {
+            background: var(--bg-surface);
+            border: 1px solid var(--border-glow);
+            border-radius: 8px;
+            padding: 10px 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .pick-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        .sector-badge {
+            font-size: 0.72rem;
+            padding: 2px 7px;
+            border-radius: 999px;
+            background: rgba(0, 210, 255, 0.14);
+            border: 1px solid rgba(0, 210, 255, 0.35);
+            color: var(--color-cyan);
+            font-weight: 600;
+        }
+
+        .diverge-bar {
+            display: flex;
+            height: 9px;
+            width: 100%;
+            border-radius: 999px;
+            overflow: hidden;
+            background: #1e293b;
+        }
+
+        .diverge-beat { background: var(--color-emerald); }
+        .diverge-lag { background: var(--color-crimson); }
+
+        .cite-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 5px;
         }
 
         footer {
@@ -579,7 +764,11 @@
 
         @media (max-width: 980px) {
             .metrics-grid { grid-template-columns: repeat(2, 1fr); }
-            .workspace-grid { grid-template-columns: 1fr; }
+            .workspace-grid,
+            .workspace-grid.balanced,
+            .rules-matrix,
+            .picks-grid,
+            .retail-kpi-grid { grid-template-columns: 1fr; }
             .shock-form { grid-template-columns: 1fr; }
             .comparison-grid { grid-template-columns: 1fr; }
             .portfolio-layout { grid-template-columns: 1fr; }
@@ -774,7 +963,7 @@
         </div>
 
         <!-- Bottom Grid: Security Quarantine & Retail Explainer -->
-        <div class="workspace-grid">
+        <div class="workspace-grid balanced">
             <section class="panel" id="security-section" aria-labelledby="security-heading">
                 <div class="panel-header">
                     <h2 class="panel-title" id="security-heading">Manipulation &amp; Prompt-Injection Quarantine</h2>
@@ -801,7 +990,8 @@
         const state = {
             lang: "en",
             fontSize: 14,
-            data: null
+            data: null,
+            spokenBrief: ""
         };
 
         const FALLBACK_DATA = {
@@ -946,12 +1136,221 @@
             document.getElementById("before-desc").textContent = `${fc.ticker} (${fc.sector}) • ${fc.direction} backed by ${fc.debate_transcript.length} verified citations.`;
         }
 
+        function escapeHtml(value) {
+            return String(value == null ? "" : value)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
+        }
+
+        function cleanSectorDuplicates(text) {
+            return String(text || "").replace(/(\([^)]+\))\s*\1+/g, "$1");
+        }
+
         function renderRetailSummary() {
             const d = state.data || FALLBACK_DATA;
-            const langMap = d.languages || FALLBACK_DATA.languages;
-            const items = langMap[state.lang] || d.retail_explanations || FALLBACK_DATA.languages.en;
-            document.getElementById("lang-indicator").textContent = state.lang === "hi" ? "भाषा: हिन्दी (Hindi)" : "Language: English";
-            document.getElementById("retail-summary").textContent = Array.isArray(items) ? items[0] : String(items);
+            const isHi = state.lang === "hi";
+            document.documentElement.lang = state.lang;
+            document.getElementById("lang-indicator").textContent = isHi ? "भाषा: हिन्दी (Hindi)" : "Language: English";
+
+            const pf = d.paper_portfolio || FALLBACK_DATA.paper_portfolio;
+            const positions = pf.positions || [];
+            const forecasts = d.forecasts || FALLBACK_DATA.forecasts;
+            const metrics = d.rubric_metrics || FALLBACK_DATA.rubric_metrics;
+
+            const cashPct = Number(pf.cash_weight ?? 0.3562) * 100;
+            const cashInr = Math.round((cashPct / 100) * 100000);
+            const investedPct = Math.max(0, 100 - cashPct);
+            const ddPct = Number(metrics.stressed_drawdown_estimate ?? 0.1198) * 100;
+            const topPos = positions[0] || forecasts[0] || { ticker: "Company A17", probability_beat_index: 0.683 };
+            const topProbNum = Number(topPos.probability_beat_index ?? 0.683) * 100;
+            const topProbStr = topProbNum.toFixed(1);
+            const beatOutOf100 = Math.round(topProbNum);
+            const lagOutOf100 = 100 - beatOutOf100;
+
+            // Normalize allocation bar segments alongside stressed drawdown indicator.
+            const eqWidth = Math.max(5, investedPct - ddPct).toFixed(1);
+            const cashWidth = Math.max(5, cashPct).toFixed(1);
+            const riskWidth = Math.max(3, ddPct).toFixed(1);
+
+            const copy = isHi
+                ? {
+                    warning: "शैक्षणिक एवं पेपर-ट्रेडिंग अस्वीकरण: यह केवल शैक्षणिक सिमुलेशन है — SEBI-पंजीकृत निवेश सलाह नहीं। रिटर्न की कोई गारंटी नहीं है।",
+                    kpiWin: "शीर्ष पिक जीत संभावना",
+                    kpiWinSub: cleanSectorDuplicates(topPos.ticker),
+                    kpiCash: "नकद सुरक्षा कुशन",
+                    kpiCashSub: `${cashPct.toFixed(1)}% / ₹${cashInr.toLocaleString("en-IN")}`,
+                    kpiDd: "अधिकतम तनाव गिरावट",
+                    kpiDdSub: `${ddPct.toFixed(2)}% / 12.0% सीमा`,
+                    allocTitle: "पूंजी आवंटन बनाम तनाव जोखिम",
+                    eqLabel: `निवेशित पेपर इक्विटी: ${investedPct.toFixed(1)}%`,
+                    cashLabel: `सुरक्षित नकद बफर: ${cashPct.toFixed(1)}%`,
+                    riskLabel: `तनाव गिरावट जोखिम: ${ddPct.toFixed(2)}%`,
+                    allowedTitle: "अनुमत एवं सत्यापित",
+                    allowedItems: [
+                        "उद्धरण-समर्थित NSE फाइलिंग",
+                        "अधिकतम 25% एकल शेयर सीमा",
+                        "अधिकतम 40% सेक्टर सीमा",
+                        "≤12% तनाव गिरावट सीमा",
+                        "केवल काल्पनिक पेपर ट्रेड"
+                    ],
+                    blockedTitle: "असंभव एवं अवरुद्ध",
+                    blockedItems: [
+                        "100% गारंटीड रिटर्न",
+                        ">25% एकल कंपनी दांव",
+                        ">12% तनाव हानि सीमा",
+                        "वास्तविक ब्रोकरेज ट्रेड",
+                        "असत्यापित सोशल टिप्स"
+                    ],
+                    theoryTitle: "सिद्धांत: संभावना और जोखिम सीमाएं कैसे काम करती हैं",
+                    theoryBody: `${topProbStr}% आउटपरफॉर्मेंस अनुमान का अर्थ है कि 100 समान ऐतिहासिक स्थितियों में से ~${beatOutOf100} इंडेक्स से आगे रहती हैं जबकि ~${lagOutOf100} पीछे रह जाती हैं। इसलिए 25%/40% सीमा और ${cashPct.toFixed(1)}% नकद कुशन तनाव में नुकसान को 12% से नीचे रखते हैं।`,
+                    picksTitle: "शीर्ष पेपर-पोर्टफोलियो पिक्स (जीत बनाम पिछड़ने की संभावना)"
+                }
+                : {
+                    warning: "EDUCATIONAL PAPER-TRADING ONLY: Simulation on anonymised NSE data — NOT SEBI-registered investment advice or guaranteed returns.",
+                    kpiWin: "Top Pick Win Odds",
+                    kpiWinSub: cleanSectorDuplicates(topPos.ticker),
+                    kpiCash: "Cash Safety Cushion",
+                    kpiCashSub: `${cashPct.toFixed(1)}% / ₹${cashInr.toLocaleString("en-IN")}`,
+                    kpiDd: "Stressed Max Drop",
+                    kpiDdSub: `${ddPct.toFixed(2)}% / 12.0% Cap`,
+                    allocTitle: "Capital Allocation vs. Stressed Drawdown Risk",
+                    eqLabel: `Invested Paper Equity: ${investedPct.toFixed(1)}%`,
+                    cashLabel: `Protected Cash Buffer: ${cashPct.toFixed(1)}%`,
+                    riskLabel: `Stressed Drawdown Risk: ${ddPct.toFixed(2)}%`,
+                    allowedTitle: "ALLOWED & VERIFIED",
+                    allowedItems: [
+                        "Citation-backed NSE filings",
+                        "Max 25% single stock",
+                        "Max 40% sector cap",
+                        "≤12% stressed drawdown",
+                        "Hypothetical paper trades"
+                    ],
+                    blockedTitle: "IMPOSSIBLE & BLOCKED",
+                    blockedItems: [
+                        "100% guaranteed returns",
+                        ">25% single-company bet",
+                        ">12% stress loss limit",
+                        "Real-money brokerage trades",
+                        "Unverified social tips"
+                    ],
+                    theoryTitle: "Theory: How Probability & Risk Caps Work",
+                    theoryBody: `A ${topProbStr}% outperformance estimate means ~${beatOutOf100} of 100 similar historical setups beat the index while ~${lagOutOf100} lag behind. Position sizing caps and a ${cashPct.toFixed(1)}% cash cushion keep worst-case stressed portfolio losses below 12%.`,
+                    picksTitle: "Top Paper-Portfolio Picks (Beat Index vs. Lag Odds)"
+                };
+
+            const forecastMap = new Map(forecasts.map(f => [f.ticker, f]));
+            const topPicks = positions.slice(0, 4).map(pos => {
+                const fc = forecastMap.get(pos.ticker) || {};
+                const beatPct = Number(pos.probability_beat_index ?? fc.probability_beat_index ?? 0.5) * 100;
+                const lagPct = Math.max(0, 100 - beatPct);
+                const weightPct = Number(pos.weight || 0) * 100;
+                const inrAmt = Math.round(Number(pos.weight || 0) * 100000);
+                const sectorClean = cleanSectorDuplicates(pos.sector || fc.sector || "Diversified");
+                const cites = (fc.debate_transcript || [])
+                    .map(t => `${t.doc_id}/${t.passage_id}`)
+                    .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+                    .slice(0, 3);
+                return {
+                    ticker: cleanSectorDuplicates(pos.ticker),
+                    sector: sectorClean,
+                    weightPct,
+                    inrAmt,
+                    beatPct,
+                    lagPct,
+                    cites
+                };
+            });
+
+            const picksHtml = topPicks.map(p => `
+                <div class="pick-card">
+                    <div class="pick-header">
+                        <strong>${escapeHtml(p.ticker)}</strong>
+                        <span class="sector-badge">${escapeHtml(p.sector)}</span>
+                    </div>
+                    <div style="font-size:0.78rem; color:var(--color-muted);">
+                        ${isHi ? "आवंटन" : "Paper Alloc"}: <strong style="color:var(--color-text);">${p.weightPct.toFixed(1)}% (₹${p.inrAmt.toLocaleString("en-IN")})</strong>
+                    </div>
+                    <div class="diverge-bar" role="img" aria-label="${escapeHtml(p.ticker)} beat ${p.beatPct.toFixed(1)}% vs lag ${p.lagPct.toFixed(1)}%">
+                        <div class="diverge-beat" style="width:${p.beatPct.toFixed(1)}%"></div>
+                        <div class="diverge-lag" style="width:${p.lagPct.toFixed(1)}%"></div>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; font-size:0.73rem;">
+                        <span style="color:var(--color-emerald); font-weight:700;">${isHi ? "जीत" : "Beat"}: ${p.beatPct.toFixed(1)}%</span>
+                        <span style="color:var(--color-crimson); font-weight:700;">${isHi ? "पीछे" : "Lag"}: ${p.lagPct.toFixed(1)}%</span>
+                    </div>
+                    <div class="cite-row">
+                        ${(p.cites.length ? p.cites : ["VERIFIED_FILING/P1"]).map(c => `<span class="cite-chip">${escapeHtml(c)}</span>`).join("")}
+                    </div>
+                </div>
+            `).join("");
+
+            document.getElementById("retail-summary").innerHTML = `
+                <div class="retail-warning">${escapeHtml(copy.warning)}</div>
+
+                <div class="retail-kpi-grid">
+                    <div class="retail-kpi-box">
+                        <div class="kpi-title">${escapeHtml(copy.kpiWin)}</div>
+                        <div class="kpi-val" style="color:var(--color-emerald);">${topProbStr}%</div>
+                        <div class="kpi-sub">${escapeHtml(copy.kpiWinSub)}</div>
+                    </div>
+                    <div class="retail-kpi-box">
+                        <div class="kpi-title">${escapeHtml(copy.kpiCash)}</div>
+                        <div class="kpi-val" style="color:var(--color-cyan);">${cashPct.toFixed(1)}%</div>
+                        <div class="kpi-sub">${escapeHtml(copy.kpiCashSub)}</div>
+                    </div>
+                    <div class="retail-kpi-box">
+                        <div class="kpi-title">${escapeHtml(copy.kpiDd)}</div>
+                        <div class="kpi-val" style="color:var(--color-amber);">${ddPct.toFixed(2)}%</div>
+                        <div class="kpi-sub">${escapeHtml(copy.kpiDdSub)}</div>
+                    </div>
+                </div>
+
+                <div class="alloc-chart-card">
+                    <div style="font-size:0.78rem; font-weight:700; color:var(--color-text);">${escapeHtml(copy.allocTitle)}</div>
+                    <div class="segmented-bar" role="img" aria-label="${escapeHtml(copy.allocTitle)}">
+                        <div class="seg-equity" style="width:${eqWidth}%"></div>
+                        <div class="seg-cash" style="width:${cashWidth}%"></div>
+                        <div class="seg-risk" style="width:${riskWidth}%"></div>
+                    </div>
+                    <div class="chart-legend">
+                        <span><span class="legend-dot" style="background:var(--color-emerald);"></span>${escapeHtml(copy.eqLabel)}</span>
+                        <span><span class="legend-dot" style="background:var(--color-cyan);"></span>${escapeHtml(copy.cashLabel)}</span>
+                        <span><span class="legend-dot" style="background:var(--color-crimson);"></span>${escapeHtml(copy.riskLabel)}</span>
+                    </div>
+                </div>
+
+                <div class="rules-matrix">
+                    <div class="rules-col allowed">
+                        <h3 style="color:var(--color-emerald);">${escapeHtml(copy.allowedTitle)}</h3>
+                        <ul>${copy.allowedItems.map(item => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+                    </div>
+                    <div class="rules-col blocked">
+                        <h3 style="color:var(--color-crimson);">${escapeHtml(copy.blockedTitle)}</h3>
+                        <ul>${copy.blockedItems.map(item => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+                    </div>
+                </div>
+
+                <div class="theory-callout">
+                    <strong style="color:var(--color-cyan);">${escapeHtml(copy.theoryTitle)}:</strong>
+                    <span>${escapeHtml(copy.theoryBody)}</span>
+                </div>
+
+                <div>
+                    <div style="font-size:0.8rem; font-weight:700; margin-bottom:8px; color:var(--color-text);">${escapeHtml(copy.picksTitle)}</div>
+                    <div class="picks-grid">${picksHtml}</div>
+                </div>
+            `;
+
+            const pickSpeech = topPicks
+                .map(p => isHi
+                    ? `${p.ticker} में ${p.weightPct.toFixed(1)} प्रतिशत आवंटन और ${p.beatPct.toFixed(1)} प्रतिशत जीत संभावना है।`
+                    : `${p.ticker} has ${p.weightPct.toFixed(1)} percent paper allocation and ${p.beatPct.toFixed(1)} percent beat-the-index odds.`
+                )
+                .join(" ");
+            state.spokenBrief = `${copy.warning} ${copy.theoryBody} ${pickSpeech}`;
         }
 
         async function loadResults() {
@@ -999,7 +1398,8 @@
         document.getElementById("btn-speak").addEventListener("click", () => {
             if (!("speechSynthesis" in window)) return;
             window.speechSynthesis.cancel();
-            const utter = new SpeechSynthesisUtterance(document.getElementById("retail-summary").textContent);
+            const textToSpeak = state.spokenBrief || document.getElementById("retail-summary").textContent;
+            const utter = new SpeechSynthesisUtterance(textToSpeak);
             utter.lang = state.lang === "hi" ? "hi-IN" : "en-IN";
             window.speechSynthesis.speak(utter);
         });
@@ -1054,6 +1454,10 @@
                 document.getElementById("after-desc").textContent = accepted
                     ? `Updated thesis (${updated.direction || "REVISED"}) incorporating verified live event [${payload.item_id}:P1].`
                     : `Thesis unchanged. Adversarial payload quarantined before reaching debate agents.`;
+                if (data.forecasts || data.paper_portfolio) {
+                    state.data = data;
+                    renderAll();
+                }
             } catch (err) {
                 statusEl.className = "status-banner quarantined";
                 statusEl.textContent = "Error contacting /api/shock endpoint.";

@@ -52,6 +52,17 @@ def _forecast_to_dict(forecast: CompanyForecast | dict[str, Any]) -> dict[str, A
     return forecast.to_dict() if isinstance(forecast, CompanyForecast) else dict(forecast)
 
 
+def _display_name_with_sector(company_name: str, sector_label: str) -> str:
+    """Avoid duplicate parenthetical sector tags like ``Company A17 (IT) (IT)``."""
+    cleaned = company_name.strip()
+    if f"({sector_label})" in cleaned:
+        return cleaned
+    if cleaned.endswith(")") and "(" in cleaned:
+        base = cleaned[: cleaned.rfind("(")].strip()
+        return f"{base} ({sector_label})"
+    return f"{cleaned} ({sector_label})"
+
+
 def _build_holding_explanation(
     holding: dict[str, Any],
     forecast: dict[str, Any],
@@ -60,19 +71,21 @@ def _build_holding_explanation(
     lag_pct = round(100.0 - prob_pct, 1)
     citations = _format_citations(forecast)
     sector_hi = SECTOR_HI.get(holding["sector"], holding["sector"])
+    name_en = _display_name_with_sector(holding["company_name"], holding["sector"])
+    name_hi = _display_name_with_sector(holding["company_name"], sector_hi)
 
     return {
         "company_id": holding["company_id"],
         "company_name": holding["company_name"],
         "plain_language_summary": (
-            f"{holding['company_name']} ({holding['sector']}): We placed "
+            f"{name_en}: We placed "
             f"{holding['allocation_pct']:.1f}% (INR {holding['amount_inr']:,.0f}) of the "
             f"paper portfolio here. Our model estimates a {prob_pct:.1f}% chance it will "
             f"do better than the broader market index over the next 4 weeks — which also "
             f"means a {lag_pct:.1f}% chance it could lag behind. Checked sources: {citations}."
         ),
         "plain_language_summary_hi": (
-            f"{holding['company_name']} ({sector_hi}): हमने पेपर पोर्टफोलियो का "
+            f"{name_hi}: हमने पेपर पोर्टफोलियो का "
             f"{holding['allocation_pct']:.1f}% (₹{holding['amount_inr']:,.0f}) हिस्सा यहां रखा है। "
             f"हमारा मॉडल अगले 4 हफ्तों में इसके व्यापक बाजार सूचकांक से बेहतर प्रदर्शन करने की "
             f"{prob_pct:.1f}% संभावना दिखाता है — जिसका अर्थ है कि {lag_pct:.1f}% संभावना यह भी है "
@@ -89,7 +102,7 @@ def _build_skipped_notes(
     skipped = [f for f in forecast_dicts if f["company_id"] not in held_ids]
     notes_en = [
         (
-            f"{f['company_name']} ({f['sector']}) was left out of the paper portfolio "
+            f"{_display_name_with_sector(f['company_name'], f['sector'])} was left out of the paper portfolio "
             f"because its 4-week beat-the-index odds ({f['calibrated_probability'] * 100:.1f}%) "
             f"did not exceed the selection edge or portfolio cap budget."
         )
@@ -97,7 +110,7 @@ def _build_skipped_notes(
     ]
     notes_hi = [
         (
-            f"{f['company_name']} ({SECTOR_HI.get(f['sector'], f['sector'])}) को पेपर पोर्टफोलियो में "
+            f"{_display_name_with_sector(f['company_name'], SECTOR_HI.get(f['sector'], f['sector']))} को पेपर पोर्टफोलियो में "
             f"शामिल नहीं किया गया क्योंकि इसके 4-सप्ताह के बाजार से बेहतर प्रदर्शन की संभावना "
             f"({f['calibrated_probability'] * 100:.1f}%) चयन सीमा से अधिक नहीं थी।"
         )
