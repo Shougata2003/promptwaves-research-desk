@@ -1,7 +1,8 @@
-"""O(1)-indexed evidence retriever with LRU caching, path containment, and citation gating."""
+"""O(1)-indexed retriever supporting CSV/JSON/JSONL ingestion, LRU caching, and citation gating."""
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 from functools import lru_cache
 import json
@@ -14,6 +15,7 @@ from src.sanitizer import SanitizationReport, sanitize_inputs
 
 
 TOKEN_RE = re.compile(r"[a-z0-9_]+", re.IGNORECASE)
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".json", ".jsonl", ".csv"})
 
 SOURCE_TO_CATEGORY: dict[str, str] = {
     "nse_price": "price",
@@ -26,6 +28,24 @@ SOURCE_TO_CATEGORY: dict[str, str] = {
 }
 
 TICKER_BUCKETS: tuple[str, ...] = ("price", "filing", "transcript", "news")
+
+NUMERIC_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "excess_return_4w_pct",
+        "volatility_4w_pct",
+        "stressed_drawdown_pct",
+        "scaled_price",
+        "scaled_volume",
+        "revenue_growth_yoy_pct",
+        "ebitda_margin_change_bps",
+        "pe_premium_pct",
+        "debt_to_equity",
+        "repo_rate_change_bps",
+        "cpi_yoy_pct",
+        "gdp_growth_pct",
+        "pre_cutoff_beat_index",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -59,19 +79,87 @@ def _passage_sort_key(passage: Passage) -> tuple[str, str, str]:
     return (passage.date, passage.doc_id, passage.passage_id)
 
 
-def _read_contained_json(json_path: Path, base_dir: Path) -> list[dict[str, Any]]:
-    """Read JSON records while enforcing canonical ``base_dir`` containment."""
-    resolved_file = json_path.resolve()
+def _parse_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes", "verified"}
+
+
+def _normalize_csv_row(row: dict[str, Any], filename: str, row_idx: int) -> dict[str, Any]:
+    """Normalize a flat CSV dictionary into the canonical EvidenceIndex record schema."""
+    doc_id = str(row.get("doc_id") or f"{Path(filename).stem.upper()}_{row_idx}").strip()
+    passage_id = str(row.get("passage_id") or "P1").strip()
+    company_id = (row.get("company_id") or row.get("ticker") or row.get("company") or "").strip() or None
+    text = str(row.get("text") or row.get("content") or row.get("body") or row.get("summary") or "").strip()
+
+    metrics: dict[str, Any] = {}
+    if isinstance(row.get("metrics"), str) and row["metrics"].strip():
+        try:
+            parsed_metrics = json.loads(row["metrics"])
+            if isinstance(parsed_metrics, dict):
+                metrics.update(parsed_metrics)
+        except json.JSONDecodeError:
+            pass
+    for key in NUMERIC_METRIC_KEYS:
+        val = row.get(key)
+        if val not in (None, ""):
+            try:
+                metrics[key] = float(val)
+            except (TypeError, ValueError):
+                continue
+
+    return {
+        "doc_id": doc_id,
+        "passage_id": passage_id,
+        "company_id": company_id,
+        "company_name": (row.get("company_name") or company_id or None),
+        "sector": (row.get("sector") or ("Macro" if company_id is None else "Diversified")).strip(),
+        "source_type": str(row.get("source_type") or "verified_news").strip(),
+        "category": str(row.get("category") or "").strip(),
+        "title": str(row.get("title") or row.get("headline") or f"{doc_id} Record").strip(),
+        "text": text,
+        "date": str(row.get("date") or row.get("shifted_date") or "").strip(),
+        "verified": _parse_bool(row.get("verified", True)),
+        "metrics": metrics,
+    }
+
+
+def _read_contained_records(file_path: Path, base_dir: Path) -> list[dict[str, Any]]:
+    """Read JSON, JSONL, or CSV records while enforcing canonical ``base_dir`` containment."""
+    resolved_file = file_path.resolve()
     if not resolved_file.is_relative_to(base_dir):
-        raise SecurityViolationError(f"Path traversal blocked outside data dir: {json_path}")
+        raise SecurityViolationError(f"Path traversal blocked outside data dir: {file_path}")
 
-    with resolved_file.open("r", encoding="utf-8") as handle:
-        payload = json.load(handle)
+    suffix = resolved_file.suffix.lower()
+    if suffix == ".json":
+        with resolved_file.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        if isinstance(payload, dict) and isinstance(payload.get("records"), list):
+            return [item for item in payload["records"] if isinstance(item, dict)]
+        return []
 
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if isinstance(payload, dict) and isinstance(payload.get("records"), list):
-        return [item for item in payload["records"] if isinstance(item, dict)]
+    if suffix == ".jsonl":
+        records: list[dict[str, Any]] = []
+        with resolved_file.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    records.append(obj)
+        return records
+
+    if suffix == ".csv":
+        with resolved_file.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            return [
+                _normalize_csv_row(dict(row), resolved_file.name, idx)
+                for idx, row in enumerate(reader, start=1)
+            ]
+
     return []
 
 
@@ -79,23 +167,27 @@ def _item_to_passage(item: dict[str, Any]) -> Passage | None:
     """Convert a sanitized dictionary record into a ``Passage`` if required keys exist."""
     doc_id = str(item.get("doc_id", "")).strip()
     passage_id = str(item.get("passage_id", "")).strip()
-    text = str(item.get("text", "")).strip()
+    text = str(item.get("text") or item.get("content") or item.get("summary") or "").strip()
     if not doc_id or not passage_id or not text:
         return None
 
     source_type = str(item.get("source_type", "verified_news")).strip().lower()
     category = str(item.get("category") or SOURCE_TO_CATEGORY.get(source_type, "news")).strip().lower()
+    company_id = item.get("company_id") or item.get("ticker")
+    if isinstance(company_id, str):
+        company_id = company_id.strip() or None
+
     return Passage(
         doc_id=doc_id,
         passage_id=passage_id,
-        company_id=item.get("company_id"),
-        company_name=item.get("company_name"),
+        company_id=company_id,
+        company_name=item.get("company_name") or company_id,
         sector=item.get("sector"),
         category=category,
         source_type=source_type,
-        title=str(item.get("title", "")).strip(),
+        title=str(item.get("title") or item.get("headline") or "").strip(),
         text=text,
-        date=str(item.get("date", "")).strip(),
+        date=str(item.get("date") or item.get("shifted_date") or "").strip(),
         verified=bool(item.get("verified", False)),
         metrics=dict(item.get("metrics") or {}),
     )
@@ -208,10 +300,10 @@ class EvidenceIndex:
         return report
 
     def load_from_directory(self, data_dir: Path | str) -> SanitizationReport:
-        """Load JSON files inside ``data_dir`` with canonical path containment checks.
+        """Load JSON, JSONL, and CSV files inside ``data_dir`` with path containment checks.
 
         Args:
-            data_dir: Directory containing anonymised JSON datasets.
+            data_dir: Directory containing anonymised local dataset files.
 
         Returns:
             SanitizationReport for all loaded records.
@@ -224,16 +316,15 @@ class EvidenceIndex:
             return SanitizationReport()
 
         all_items: list[dict[str, Any]] = []
-        for json_path in sorted(base_dir.glob("*.json")):
-            all_items.extend(_read_contained_json(json_path, base_dir))
+        candidates = sorted(
+            p for p in base_dir.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+        )
+        for file_path in candidates:
+            all_items.extend(_read_contained_records(file_path, base_dir))
         return self.add_items(all_items, sanitize=True)
 
     def clone(self) -> EvidenceIndex:
-        """Create an independent copy of the index for isolated shock simulation.
-
-        Returns:
-            Cloned ``EvidenceIndex`` with isolated buckets and LRU caches.
-        """
+        """Create an independent copy of the index for isolated shock simulation."""
         copy_idx = EvidenceIndex()
         copy_idx._passages = dict(self._passages)
         copy_idx.passages_by_ticker = {
@@ -349,6 +440,11 @@ class EvidenceIndex:
         """Retrieve top-k passages matching ``query`` via inverted index and LRU cache."""
         categories_key = tuple(sorted(c.lower() for c in categories)) if categories else None
         return list(self._cached_search(query, company_id, categories_key, top_k, self._version))
+
+    def estimate_token_count(self) -> int:
+        """Estimate total processed tokens across all indexed passages."""
+        words = sum(len(f"{p.title} {p.text}".split()) for p in self._passages.values())
+        return int(round(words * 1.3))
 
     def get_cache_metrics(self) -> dict[str, Any]:
         """Return LRU cache hit/miss statistics and O(1) index cardinality."""

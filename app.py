@@ -15,7 +15,12 @@ from typing import Any
 from urllib.parse import unquote
 
 from main import bootstrap_sample_data, run_full_pipeline
-from src.agents import CompanyForecast, apply_live_market_shock, run_research_debate
+from src.agents import (
+    CompanyForecast,
+    apply_live_market_shock,
+    compute_pre_cutoff_brier_score,
+    run_research_debate,
+)
 from src.config import ServerConfig
 from src.exceptions import DataValidationError, SecurityViolationError
 from src.explainer import explain_for_retail_investor
@@ -67,7 +72,7 @@ def resolve_static_path(raw_path: str, web_root: Path) -> Path:
     """Resolve a static URL path strictly inside ``web_root``.
 
     Args:
-        raw_path: Raw HTTP request path (may include query string or encoding).
+        raw_path: Raw HTTP request path.
         web_root: Canonical root directory for static web assets.
 
     Returns:
@@ -120,12 +125,22 @@ class ResearchDeskState:
         self.baseline_retriever = EvidenceIndex()
         self.baseline_retriever.load_from_directory(self.data_dir)
         self.baseline_forecasts: list[CompanyForecast] = run_research_debate(self.baseline_retriever)
+        self.brier_metrics = compute_pre_cutoff_brier_score(
+            self.baseline_forecasts, self.baseline_retriever
+        )
 
-        if self.output_path.exists():
-            with self.output_path.open("r", encoding="utf-8") as handle:
-                self.latest_payload: dict[str, Any] = json.load(handle)
+        loaded = self._load_existing_payload()
+        if loaded is not None and "rubric_metrics" in loaded:
+            self.latest_payload: dict[str, Any] = loaded
         else:
             self.latest_payload = run_full_pipeline(data_dir=self.data_dir, output_path=self.output_path)
+
+    def _load_existing_payload(self) -> dict[str, Any] | None:
+        if not self.output_path.exists():
+            return None
+        with self.output_path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else None
 
     def get_results(self) -> dict[str, Any]:
         """Return a shallow copy of the latest full research desk payload."""
@@ -155,23 +170,38 @@ class ResearchDeskState:
                 tracemalloc.stop()
 
             post_retriever: EvidenceIndex = shock_result["updated_retriever"]
+            peak_kb = round(peak_mem / 1024.0, 2)
+            tokens = post_retriever.estimate_token_count()
             updated = dict(self.latest_payload)
             updated["indexed_passage_count_post_shock"] = len(post_retriever)
             updated["live_market_shock_verification"] = {
                 "sanitization": shock_result["sanitization"],
                 "accepted_doc_ids": [item["doc_id"] for item in shock_result["accepted_shocks"]],
                 "quarantined_events": shock_result["quarantined_shocks"],
+                "verified_filings_checked": shock_result["verified_filings_checked"],
                 "probability_deltas": shock_result["probability_deltas"],
             }
             updated["post_shock_forecasts"] = [f.to_dict() for f in post_forecasts]
             updated["post_shock_portfolio"] = post_portfolio
             updated["retail_explainer"] = explainer
+            updated["rubric_metrics"] = {
+                "brier_score": self.brier_metrics["brier_score"],
+                "brier_skill_score": self.brier_metrics["brier_skill_score"],
+                "evaluated_companies": self.brier_metrics["evaluated_companies"],
+                "estimated_sharpe_ratio": post_portfolio["estimated_sharpe_ratio"],
+                "stressed_drawdown_estimate": post_portfolio["stressed_drawdown_estimate"],
+                "latency_ms": elapsed_ms,
+                "peak_memory_kb": peak_kb,
+                "token_count_estimate": tokens,
+                "estimated_run_cost_usd": 0.0,
+            }
             updated["performance_metrics"] = {
                 "execution_latency_ms": {"live_shock_request_ms": elapsed_ms, "total_pipeline_ms": elapsed_ms},
-                "memory_usage": {
-                    "current_memory_kb": round(current_mem / 1024.0, 2),
-                    "peak_memory_kb": round(peak_mem / 1024.0, 2),
-                },
+                "latency_ms": elapsed_ms,
+                "memory_usage": {"current_memory_kb": round(current_mem / 1024.0, 2), "peak_memory_kb": peak_kb},
+                "peak_memory_kb": peak_kb,
+                "token_count_estimate": tokens,
+                "estimated_run_cost_usd": 0.0,
                 "cache_metrics": {
                     "baseline_retriever": self.baseline_retriever.get_cache_metrics(),
                     "post_shock_retriever": post_retriever.get_cache_metrics(),
@@ -265,35 +295,27 @@ def _make_handler(
 
 
 def create_server(
-    host: str = DEFAULT_SERVER_CONFIG.host,
-    port: int = DEFAULT_SERVER_CONFIG.port,
+    host: str | None = None,
+    port: int | None = None,
     data_dir: Path | str = BASE_DIR / DEFAULT_SERVER_CONFIG.data_dir,
     output_path: Path | str = BASE_DIR / DEFAULT_SERVER_CONFIG.output_path,
     web_dir: Path | str = BASE_DIR / DEFAULT_SERVER_CONFIG.web_dir,
-    server_config: ServerConfig = DEFAULT_SERVER_CONFIG,
+    server_config: ServerConfig | None = None,
 ) -> ThreadingHTTPServer:
-    """Create a configured, hardened ``ThreadingHTTPServer`` instance.
-
-    Args:
-        host: Host interface to bind.
-        port: Port number (0 selects an ephemeral port).
-        data_dir: Directory containing anonymised JSON datasets.
-        output_path: Path for initial/fallback pipeline JSON output.
-        web_dir: Static web asset root directory.
-        server_config: Server configuration holding payload size limit.
-
-    Returns:
-        Ready-to-serve ``ThreadingHTTPServer``.
-    """
+    """Create a configured, hardened ``ThreadingHTTPServer`` instance."""
+    cfg = server_config or ServerConfig()
+    bind_host = cfg.host if host is None else host
+    bind_port = cfg.port if port is None else port
     state = ResearchDeskState(data_dir=data_dir, output_path=output_path)
-    handler = _make_handler(state, Path(web_dir), server_config.max_body_bytes)
-    return ThreadingHTTPServer((host, port), handler)
+    handler = _make_handler(state, Path(web_dir), cfg.max_body_bytes)
+    return ThreadingHTTPServer((bind_host, bind_port), handler)
 
 
 def main() -> None:
-    """Start the accessible local web server using structured logging."""
+    """Start the accessible local/cloud web server bound to ``0.0.0.0:$PORT``."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    server = create_server()
+    cfg = ServerConfig()
+    server = create_server(server_config=cfg)
     host, port = server.server_address
     LOGGER.info("PromptWaves Accessible Research Desk listening at http://%s:%d", host, port)
     try:

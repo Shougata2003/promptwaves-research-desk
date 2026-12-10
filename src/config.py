@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import os
 
 from src.exceptions import DataValidationError, PortfolioConstraintError
+
+
+def _default_port_from_env() -> int:
+    raw = os.environ.get("PORT", "8000").strip()
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise DataValidationError(f"Invalid PORT environment variable: {raw}") from exc
 
 
 @dataclass(frozen=True)
@@ -106,16 +115,16 @@ class ServerConfig:
     """Configuration for the hardened stdlib HTTP server.
 
     Attributes:
-        host: Interface address to bind.
-        port: TCP port (0 selects an ephemeral OS port).
+        host: Interface address to bind (defaults to ``0.0.0.0`` for cloud hosting).
+        port: TCP port (reads ``PORT`` environment variable, defaulting to ``8000``).
         max_body_bytes: Maximum accepted POST payload size in bytes.
         data_dir: Relative or absolute path to data directory.
         output_path: Path to forecast and portfolio JSON output.
         web_dir: Path to static web UI root directory.
     """
 
-    host: str = "127.0.0.1"
-    port: int = 8000
+    host: str = "0.0.0.0"
+    port: int = field(default_factory=_default_port_from_env)
     max_body_bytes: int = 32_768
     data_dir: str = "data"
     output_path: str = "outputs/forecast_and_portfolio.json"

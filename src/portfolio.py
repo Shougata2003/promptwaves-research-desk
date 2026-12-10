@@ -1,4 +1,4 @@
-"""Paper-trading portfolio builder enforcing strict position, sector, and drawdown caps."""
+"""Paper-trading portfolio builder enforcing position, sector, and drawdown caps."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ def _extract_forecast_fields(item: CompanyForecast | dict[str, Any]) -> dict[str
             "calibrated_probability": item.calibrated_probability,
             "stressed_drawdown": item.stressed_drawdown,
             "expected_excess_return_4w": item.expected_excess_return_4w,
+            "volatility_4w_pct": item.volatility_4w_pct,
         }
     return {
         "company_id": str(item["company_id"]),
@@ -38,6 +39,7 @@ def _extract_forecast_fields(item: CompanyForecast | dict[str, Any]) -> dict[str
         "calibrated_probability": float(item["calibrated_probability"]),
         "stressed_drawdown": float(item.get("stressed_drawdown", 0.18)),
         "expected_excess_return_4w": float(item.get("expected_excess_return_4w", 0.0)),
+        "volatility_4w_pct": float(item.get("volatility_4w_pct", 4.0)),
     }
 
 
@@ -94,6 +96,22 @@ def _redistribute_surplus(
     return True
 
 
+def _estimate_sharpe_ratio(holdings: list[dict[str, Any]], meta_map: dict[str, dict[str, Any]]) -> float:
+    """Compute annualized estimated Sharpe ratio from 4-week excess returns and volatility."""
+    if not holdings:
+        return 0.0
+    port_excess_4w = sum(h["weight"] * h["expected_excess_return_4w"] for h in holdings)
+    idiosyncratic_var = sum(
+        (h["weight"] * meta_map[h["company_id"]]["volatility_4w_pct"]) ** 2 for h in holdings
+    )
+    weighted_vol_sum = sum(h["weight"] * meta_map[h["company_id"]]["volatility_4w_pct"] for h in holdings)
+    # Conservative blend of uncorrelated variance and moderate cross-stock co-movement.
+    port_vol_4w = math.sqrt(0.65 * idiosyncratic_var + 0.35 * (weighted_vol_sum**2))
+    if port_vol_4w <= 1e-9:
+        return 0.0
+    return round((port_excess_4w / port_vol_4w) * math.sqrt(13.0), 3)
+
+
 def _empty_portfolio(capital_inr: float, risk_cfg: RiskConfig) -> dict[str, Any]:
     return {
         "capital_inr": round(capital_inr, 2),
@@ -104,7 +122,9 @@ def _empty_portfolio(capital_inr: float, risk_cfg: RiskConfig) -> dict[str, Any]
         "total_equity_weight": 0.0,
         "sector_weights": {},
         "portfolio_stressed_drawdown": 0.0,
+        "stressed_drawdown_estimate": 0.0,
         "portfolio_stressed_drawdown_pct": 0.0,
+        "estimated_sharpe_ratio": 0.0,
         "risk_limits": {
             "max_single_position": risk_cfg.max_single_position,
             "max_sector_weight": risk_cfg.max_sector_weight,
@@ -156,7 +176,7 @@ def build_paper_portfolio(
         risk_config: Immutable risk cap configuration.
 
     Returns:
-        Dictionary containing holdings, cash reserve, risk metrics, and constraint checks.
+        Dictionary containing holdings, cash reserve, Sharpe/drawdown metrics, and constraint checks.
     """
     cap_inr = risk_config.default_capital_inr if capital_inr is None else capital_inr
     prob_cutoff = risk_config.min_edge_probability if min_probability is None else min_probability
@@ -190,7 +210,9 @@ def build_paper_portfolio(
     cash_weight = round(max(0.0, 1.0 - total_equity), prec)
     sector_weights = {s: round(v, prec) for s, v in sorted(_sector_totals(rounded, sectors).items())}
     stressed_dd = round(sum(rounded[cid] * drawdowns[cid] for cid in rounded), prec)
-    holdings = _build_holding_records(rounded, {f["company_id"]: f for f in eligible}, drawdowns, cap_inr)
+    meta_map = {f["company_id"]: f for f in eligible}
+    holdings = _build_holding_records(rounded, meta_map, drawdowns, cap_inr)
+    sharpe = _estimate_sharpe_ratio(holdings, meta_map)
 
     return {
         "capital_inr": round(cap_inr, 2),
@@ -201,7 +223,9 @@ def build_paper_portfolio(
         "total_equity_weight": total_equity,
         "sector_weights": sector_weights,
         "portfolio_stressed_drawdown": stressed_dd,
+        "stressed_drawdown_estimate": stressed_dd,
         "portfolio_stressed_drawdown_pct": round(stressed_dd * 100.0, 2),
+        "estimated_sharpe_ratio": sharpe,
         "risk_limits": {
             "max_single_position": risk_config.max_single_position,
             "max_sector_weight": risk_config.max_sector_weight,

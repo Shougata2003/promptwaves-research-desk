@@ -1,65 +1,43 @@
 # PromptWaves Research Desk — Signal in the Noise
 
-An autonomous AI research desk prototype built for the **"Signal in the Noise"** vertical, producing citation-grounded, Brier-calibrated 4-week stock forecasts, risk-constrained paper-trading portfolios, and a hardened WCAG 2.1 AA accessible bilingual web UI on anonymised NSE company data—with zero heavy external dependencies.
+An autonomous AI research desk built for the **Round 2 "Signal in the Noise"** vertical in the PromptWaves Participant Handbook—modeling **50 anonymised NSE companies (`Company A01` through `Company A50`)** with Brier-calibrated 4-week forecasts, risk-constrained paper portfolios, O(1) indexed retrieval, and a hardened WCAG 2.1 AA bilingual web UI.
 
 ## Chosen Vertical: Signal in the Noise
 
-Retail investors face a constant flood of market noise—unverified WhatsApp/Telegram stock tips, sensational headlines, and adversarial prompt-injection payloads mixed into external feeds. This project separates **verifiable fundamental and macro signals** from noise before any research agent or portfolio allocator touches the data.
+Retail investors face a constant flood of market noise—unverified social stock tips, sensational rumours, and adversarial prompt-injection payloads mixed into external feeds. This project separates **verifiable fundamental and macro signals** from noise before any research agent or portfolio allocator touches the data.
+
+## Time Machine Dataset & Rubric Metrics
+
+- **50-Company Anonymised Schema (`main.py`, `src/retriever.py`)**: When `data/` is empty, `bootstrap_sample_data()` generates 50 anonymised companies (`Company A01`–`Company A50`, including `Company A17`) with shifted pre-cutoff dates (`2024-08` to `2024-09`), scaled prices/volumes, quarterly filings/transcripts, RBI/inflation macro events, and a news/social feed with planted rumours and prompt injections.
+- **Flexible Local Ingestion (`src/retriever.py`)**: Cleanly ingests `.json`, `.jsonl`, and `.csv` files dropped into `data/` using canonical `Path.resolve()` containment—strictly enforcing **zero external market data** and **zero de-anonymisation**.
+- **Rubric Metrics Exported (`outputs/forecast_and_portfolio.json`)**:
+  - `brier_score` & `brier_skill_score` (pre-cutoff calibration validation)
+  - `estimated_sharpe_ratio` & `stressed_drawdown_estimate` (`<= 12%` cap)
+  - `latency_ms` (`time.perf_counter`), `peak_memory_kb` (`tracemalloc`), `token_count_estimate`, and `estimated_run_cost_usd: 0.0`
 
 ## Security Architecture & Code Quality
 
-1. **Obfuscation-Resistant Input Quarantine (`src/sanitizer.py`)**
-   - Normalizes all text using `unicodedata.normalize("NFKC", text)`, strips zero-width/invisible format (`Cf`) characters, folds common Cyrillic/Greek homoglyphs, HTML-unescapes markers, and decodes Base64 candidate tokens before regex scanning.
-   - Blocks prompt-injection patterns, role markers (`<|im_start|>`, `[INST]`, `### System:`), and unverified social rumours/tipster hype before data reaches the retriever or debate agents.
-
-2. **Hardened HTTP Server (`app.py`)**
-   - Attaches strict security headers to every HTTP response: `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: geolocation=(), microphone=(), camera=()`.
-   - Enforces a `32,768`-byte (`ServerConfig.max_body_bytes`) POST payload limit (`413 Payload Too Large`), strict `application/json` `Content-Type` validation (`415 Unsupported Media Type`), recursive `html.escape` XSS sanitization on `/api/shock` inputs, canonical `Path.resolve()` path-traversal containment (`403 Forbidden`), and sanitized `500` error responses without leaking stack traces.
-
-3. **Modular, Typed Architecture (`src/config.py`, `src/exceptions.py`, `src/retriever.py`)**
-   - Uses frozen, self-validating `@dataclass(frozen=True)` configuration objects (`RiskConfig`, `CalibrationConfig`, `ServerConfig`) and a clean domain exception hierarchy (`SecurityViolationError`, `CitationValidationError`, `PortfolioConstraintError`, `DataValidationError`).
-   - Enforces canonical `Path.resolve()` containment when loading JSON files from `data/` and uses structured Python `logging` instead of raw `print()` calls.
-   - Uses PEP 484 type annotations (`from __future__ import annotations`), Google-style docstrings, and small single-responsibility helper functions.
+1. **Obfuscation-Resistant Input Quarantine (`src/sanitizer.py`)**: Applies `html.unescape`, `unicodedata.normalize("NFKC", ...)`, zero-width/`Cf` character stripping, Cyrillic/Greek homoglyph folding, and Base64 candidate decoding before scanning for prompt injections, role markers (`<|im_start|>`, `[INST]`, `### System:`), and unverified social rumours.
+2. **Hardened HTTP Server (`app.py`, `Procfile`)**: Binds to `0.0.0.0:$PORT` for cloud hosting, serves `web/index.html`, `/api/results`, and `POST /api/shock`, enforces `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `32,768`-byte payload limits (`413`), strict `application/json` checks (`415`), `html.escape` input sanitization, canonical `Path.resolve()` traversal protection (`403`/`404`), and non-leaking `500` responses.
+3. **Modular Typed Architecture (`src/config.py`, `src/exceptions.py`)**: Uses frozen self-validating `@dataclass(frozen=True)` configs (`CalibrationConfig`, `RiskConfig`, `ServerConfig`), domain exceptions, PEP 484 type annotations, Google-style docstrings, and structured `logging`.
 
 ## Efficiency & Accessibility Architecture
 
-- **O(1) Indexed Retrieval & LRU Caching (`src/retriever.py`, `src/agents.py`)**: Maintains O(1) lookup structures (`passages_by_ticker`, `macro_passages`, `market_passages`, `_company_metadata`, inverted `_token_index`) with `functools.lru_cache` memoization, pre-partitions ticker evidence once per company across `BullAnalyst`, `BearAnalyst`, `MacroRiskAnalyst`, and `JudgeAgent`, and logs `time.perf_counter()` latency, `tracemalloc` peak memory, and cache hit metrics to `outputs/forecast_and_portfolio.json`.
-- **Brier Calibration & Portfolio Caps (`src/agents.py`, `src/portfolio.py`)**: Outputs Brier-shrunk 4-week probabilities clamped to `[0.30, 0.78]` and enforces `25%` single-position, `40%` sector, and `12%` stressed drawdown limits.
-- **WCAG 2.1 AA Bilingual Web UI (`src/explainer.py`, `web/index.html`)**: Generates plain-language English & Hindi (हिन्दी) summaries with explicit educational/non-advice disclaimers, semantic HTML5 landmarks (`<header>`, `<nav>`, `<main>`, `<section>`, `<article>`, `<footer>`), `:focus-visible` keyboard indicators, `aria-live="polite"` status announcements, `A-`/`A+` font-size scaling, Web Speech API (`speechSynthesis`) **Read Aloud**, and an interactive Live Market Shock tester.
+- **O(1) Retrieval & Pre-Partitioned Debate (`src/retriever.py`, `src/agents.py`)**: Uses `passages_by_ticker`, `macro_passages`, `market_passages`, and `functools.lru_cache`, partitions ticker evidence once per company across `BullAnalyst`, `BearAnalyst`, `MacroRiskAnalyst`, and `JudgeAgent`, and outputs Brier-shrunk probabilities in `[0.30, 0.78]`.
+- **Portfolio Risk Guardrails (`src/portfolio.py`)**: Enforces `25%` single-position, `40%` sector, and `12%` stressed drawdown caps.
+- **Live Judging Market Shock UX & WCAG 2.1 AA UI (`web/index.html`, `src/explainer.py`)**: Provides one-click presets for **(a) Real Shock (RBI 50 bps rate hike)**, **(b) Fake Shock (AnonTrader rumour on Company A17)**, and **(c) Poisoned Document (System override 99%)**, a side-by-side **Before vs. After Shock** comparison card, English & Hindi (हिन्दी) summaries, `A-`/`A+` text scaling, keyboard `:focus-visible` outlines, `aria-live="polite"`, and Web Speech API **Read Aloud**.
 
 ## Run Commands
 
-Install test dependency (`pytest>=8.0.0`):
-
 ```bash
 pip install -r requirements.txt
-```
-
-Run the CLI pipeline:
-
-```bash
 python main.py
-```
-
-Start the hardened accessible local web server (`http://127.0.0.1:8000`):
-
-```bash
 python app.py
-```
-
-Run the test suite:
-
-```bash
 pytest -v
 ```
 
-## Assumptions Made
+## Disclosures
 
-- **Anonymised sample data**: All company identifiers (`NSE_CORP_A` through `NSE_CORP_F`), prices, filings, and news in the bootstrapped `data/` directory are synthetic, schema-compatible anonymised representations designed for offline reproducibility and `< 10 MB` repository size.
-- **Deterministic heuristic scoring**: Analyst scoring uses deterministic metric + keyword extraction over retrieved passages rather than live external LLM API calls, ensuring reproducible tests, zero API key requirements, and full auditability.
-- **Conservative stressed drawdown**: Portfolio stressed drawdown is computed conservatively as the weighted sum of individual stressed drawdowns (`sum(w_i * dd_i)`), assuming adverse co-movement across equities and `0%` drawdown on the cash reserve.
-- **Educational paper trading only**: Outputs represent simulated paper allocations (`INR 100,000` notional capital) and do not constitute SEBI-registered financial advice.
-
-## AI Coding Assistance Disclosure
-
-AI coding assistance (Google Antigravity) was used to design, implement, harden, and verify the modular Python backend, accessible HTML5 interface, sample data generator, pytest suite, and documentation in this repository.
+- **Stack & Models Used**: 100% local deterministic Python 3 multi-agent architecture (`BullAnalyst`, `BearAnalyst`, `MacroRiskAnalyst`, `JudgeAgent`) built solely on the Python standard library (`http.server`, `functools.lru_cache`, `unicodedata`, `tracemalloc`, `csv`, `json`) plus `pytest` for automated testing. Uses **zero external LLM APIs**, **zero external market data**, and **zero de-anonymisation** (`estimated_run_cost_usd: 0.0`).
+- **AI Coding Assistants Used**: Google Antigravity and Gemini were used to assist in designing, implementing, hardening, and testing this codebase.
+- **Educational & Paper-Trading Risk Disclaimer**: This project is a simulated educational paper-trading demonstration on anonymised sample data only. It is **not** SEBI-registered investment advice, a buy/sell recommendation, or a guarantee of future returns.

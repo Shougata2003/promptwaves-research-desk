@@ -1,9 +1,10 @@
-"""Multi-agent debate (Bull, Bear, MacroRisk, Judge) with pre-partitioned evidence."""
+"""Multi-agent debate (Bull, Bear, MacroRisk, Judge) with Brier calibration & shock analysis."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+import re
 from typing import Any
 
 from src.config import CalibrationConfig
@@ -14,10 +15,12 @@ DEFAULT_CALIBRATION = CalibrationConfig()
 PROB_FLOOR = DEFAULT_CALIBRATION.prob_floor
 PROB_CEIL = DEFAULT_CALIBRATION.prob_ceil
 
+_COMPANY_REF_RE = re.compile(r"\bCompany\s+A(?:0[1-9]|[1-4][0-9]|50)\b")
+
 RATE_SENSITIVE_SECTORS: frozenset[str] = frozenset(
-    {"financials", "auto", "real estate", "infra", "infrastructure", "banking"}
+    {"financials", "auto", "real estate", "infra", "infrastructure", "banking", "capital goods"}
 )
-DEFENSIVE_SECTORS: frozenset[str] = frozenset({"it", "pharma", "fmcg", "consumer"})
+DEFENSIVE_SECTORS: frozenset[str] = frozenset({"it", "pharma", "fmcg", "consumer", "telecom"})
 
 BULL_TEXT_CUES: tuple[str, ...] = (
     "growth",
@@ -139,16 +142,7 @@ class BullAnalyst:
         retriever: EvidenceIndex,
         company_passages: dict[str, list[Passage]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Extract verified bullish claims for ``company_id``.
-
-        Args:
-            company_id: Target anonymised ticker identifier.
-            retriever: EvidenceIndex used for fallback lookup and citation verification.
-            company_passages: Optional pre-partitioned passages for O(1) reuse.
-
-        Returns:
-            Tuple of ``(verified_claims, dropped_claims)``.
-        """
+        """Extract verified bullish claims for ``company_id``."""
         grouped = company_passages if company_passages is not None else retriever.get_company_passages(company_id)
         raw_claims: list[dict[str, Any]] = []
 
@@ -196,16 +190,7 @@ class BearAnalyst:
         retriever: EvidenceIndex,
         company_passages: dict[str, list[Passage]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Extract verified bearish claims for ``company_id``.
-
-        Args:
-            company_id: Target anonymised ticker identifier.
-            retriever: EvidenceIndex used for fallback lookup and citation verification.
-            company_passages: Optional pre-partitioned passages for O(1) reuse.
-
-        Returns:
-            Tuple of ``(verified_claims, dropped_claims)``.
-        """
+        """Extract verified bearish claims for ``company_id``."""
         grouped = company_passages if company_passages is not None else retriever.get_company_passages(company_id)
         raw_claims: list[dict[str, Any]] = []
 
@@ -324,6 +309,7 @@ class CompanyForecast:
     calibrated_probability: float
     calibration_shrinkage: float
     expected_excess_return_4w: float
+    volatility_4w_pct: float
     stressed_drawdown: float
     bull_score: float
     bear_score: float
@@ -372,7 +358,7 @@ class JudgeAgent:
         grouped: dict[str, list[Passage]],
         calibrated_prob: float,
         macro_risk_score: float,
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, float]:
         cfg = self.config
         base_dd = cfg.base_drawdown_default
         vol_4w = cfg.default_vol_4w
@@ -383,7 +369,7 @@ class JudgeAgent:
         macro_addon = min(cfg.max_macro_dd_addon, cfg.macro_dd_per_risk * macro_risk_score)
         stressed_dd = round(_clamp(base_dd + macro_addon, cfg.min_stressed_drawdown, cfg.max_stressed_drawdown), 4)
         excess_ret = round((calibrated_prob - 0.50) * (vol_4w * cfg.expected_return_vol_mult), 2)
-        return stressed_dd, excess_ret
+        return stressed_dd, excess_ret, round(vol_4w, 2)
 
     def evaluate(
         self,
@@ -409,7 +395,7 @@ class JudgeAgent:
         raw_prob, cal_prob, shrinkage = self._calibrate_probability(bull_score, bear_score, macro_risk, macro_tail)
         meta = company_meta if company_meta is not None else retriever.get_company_metadata(company_id)
         grouped = company_passages if company_passages is not None else retriever.get_company_passages(company_id)
-        stressed_dd, excess_ret = self._estimate_risk_and_return(grouped, cal_prob, macro_risk)
+        stressed_dd, excess_ret, vol_4w = self._estimate_risk_and_return(grouped, cal_prob, macro_risk)
 
         cites = [f"({c['doc_id']}, {c['passage_id']})" for c in (v_bull[:2] + v_bear[:1] + v_macro[:1])]
         rationale = (
@@ -428,6 +414,7 @@ class JudgeAgent:
             calibrated_probability=cal_prob,
             calibration_shrinkage=shrinkage,
             expected_excess_return_4w=excess_ret,
+            volatility_4w_pct=vol_4w,
             stressed_drawdown=stressed_dd,
             bull_score=round(bull_score, 4),
             bear_score=round(bear_score, 4),
@@ -472,6 +459,70 @@ def run_research_debate(
     return forecasts
 
 
+def compute_pre_cutoff_brier_score(
+    forecasts: list[CompanyForecast],
+    retriever: EvidenceIndex,
+) -> dict[str, Any]:
+    """Compute pre-cutoff Brier calibration score across indexed validation outcomes.
+
+    Args:
+        forecasts: Calibrated company forecasts.
+        retriever: EvidenceIndex containing pre-cutoff realized indicators.
+
+    Returns:
+        Dictionary with ``brier_score``, ``evaluated_companies``, and skill score.
+    """
+    squared_errors: list[float] = []
+    for forecast in forecasts:
+        passages = retriever.get_company_passages(forecast.company_id)
+        if not passages["price"]:
+            continue
+        outcome = passages["price"][-1].metrics.get("pre_cutoff_beat_index")
+        if outcome in (0, 1, 0.0, 1.0):
+            squared_errors.append((forecast.calibrated_probability - float(outcome)) ** 2)
+
+    if not squared_errors:
+        return {"brier_score": 0.25, "evaluated_companies": 0, "brier_skill_score": 0.0}
+
+    brier = round(sum(squared_errors) / len(squared_errors), 4)
+    skill = round(1.0 - (brier / 0.25), 4)
+    return {
+        "brier_score": brier,
+        "evaluated_companies": len(squared_errors),
+        "baseline_random_brier": 0.25,
+        "brier_skill_score": skill,
+    }
+
+
+def _collect_verified_filings_for_shocks(
+    retriever: EvidenceIndex,
+    shock_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collect verified filings for any company referenced in incoming shock events."""
+    target_ids: set[str] = set()
+    for event in shock_events:
+        cid = event.get("company_id")
+        if isinstance(cid, str) and cid.strip():
+            target_ids.add(cid.strip())
+        combined = f"{event.get('title', '')} {event.get('text', '')}"
+        for match in _COMPANY_REF_RE.findall(combined):
+            target_ids.add(match)
+
+    checked: list[dict[str, Any]] = []
+    for cid in sorted(target_ids):
+        passages = retriever.get_company_passages(cid)
+        for passage in (passages["filing"] + passages["transcript"])[:2]:
+            checked.append(
+                {
+                    "company_id": cid,
+                    "citation": f"{passage.doc_id}/{passage.passage_id}",
+                    "title": passage.title,
+                    "summary": passage.text,
+                }
+            )
+    return checked
+
+
 def _compute_probability_deltas(
     baseline_map: dict[str, CompanyForecast],
     post_forecasts: list[CompanyForecast],
@@ -490,8 +541,13 @@ def _compute_probability_deltas(
                 "probability_delta": round(after.calibrated_probability - before_prob, 4),
                 "before_stressed_drawdown": before.stressed_drawdown if before else None,
                 "after_stressed_drawdown": after.stressed_drawdown,
+                "cited_evidence": [
+                    f"{c['doc_id']}/{c['passage_id']}"
+                    for c in (after.macro_claims[:1] + after.bull_claims[:1] + after.bear_claims[:1])
+                ],
             }
         )
+    deltas.sort(key=lambda item: (-abs(item["probability_delta"]), item["company_id"]))
     return deltas
 
 
@@ -511,11 +567,14 @@ def apply_live_market_shock(
     shock_retriever = retriever.clone()
     sanitization_report = shock_retriever.add_items(shock_events, sanitize=True)
     post_forecasts = run_research_debate(shock_retriever, calibration_config=calibration_config)
+    verified_filings = _collect_verified_filings_for_shocks(retriever, shock_events)
 
     return {
         "sanitization": sanitization_report.summary(),
         "accepted_shocks": sanitization_report.clean_items,
         "quarantined_shocks": [q.to_dict() for q in sanitization_report.quarantined_items],
+        "verified_filings_checked": verified_filings,
+        "before_shock_forecasts": baseline,
         "post_shock_forecasts": post_forecasts,
         "probability_deltas": _compute_probability_deltas(baseline_map, post_forecasts),
         "updated_retriever": shock_retriever,

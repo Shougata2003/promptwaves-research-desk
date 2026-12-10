@@ -30,6 +30,9 @@ SECTOR_HI: dict[str, str] = {
     "Pharma": "फार्मा",
     "Auto": "ऑटोमोबाइल",
     "FMCG": "उपभोक्ता वस्तुएं (FMCG)",
+    "Energy": "ऊर्जा",
+    "Capital Goods": "पूंजीगत वस्तुएं",
+    "Telecom": "दूरसंचार",
 }
 
 
@@ -88,18 +91,22 @@ def _build_skipped_notes(
         (
             f"{f['company_name']} ({f['sector']}) was left out of the paper portfolio "
             f"because its 4-week beat-the-index odds ({f['calibrated_probability'] * 100:.1f}%) "
-            f"did not show a clear edge above 50.5%."
+            f"did not exceed the selection edge or portfolio cap budget."
         )
-        for f in skipped
+        for f in skipped[:6]
     ]
     notes_hi = [
         (
             f"{f['company_name']} ({SECTOR_HI.get(f['sector'], f['sector'])}) को पेपर पोर्टफोलियो में "
             f"शामिल नहीं किया गया क्योंकि इसके 4-सप्ताह के बाजार से बेहतर प्रदर्शन की संभावना "
-            f"({f['calibrated_probability'] * 100:.1f}%) 50.5% से स्पष्ट रूप से अधिक नहीं थी।"
+            f"({f['calibrated_probability'] * 100:.1f}%) चयन सीमा से अधिक नहीं थी।"
         )
-        for f in skipped
+        for f in skipped[:6]
     ]
+    if len(skipped) > 6:
+        extra = len(skipped) - 6
+        notes_en.append(f"{extra} additional companies were also screened out by probability or risk caps.")
+        notes_hi.append(f"{extra} अन्य कंपनियों को भी संभावना या जोखिम सीमा के कारण बाहर रखा गया।")
     return notes_en, notes_hi
 
 
@@ -129,19 +136,37 @@ def _build_shock_summaries(shock_result: dict[str, Any] | None) -> tuple[str | N
         return None, None
     accepted = shock_result.get("accepted_shocks", [])
     quarantined = shock_result.get("quarantined_shocks", [])
+    filings_checked = shock_result.get("verified_filings_checked", [])
     total = len(accepted) + len(quarantined)
+
+    details_en: list[str] = []
+    details_hi: list[str] = []
+    if accepted:
+        titles = ", ".join(a.get("title", a.get("doc_id", "macro")) for a in accepted)
+        details_en.append(
+            f"Verified event(s) ({titles}) entered the MacroRiskAnalyst debate, tightening "
+            f"probabilities most for rate-sensitive Financials, Auto, and Capital Goods."
+        )
+        details_hi.append(
+            f"सत्यापित घटना ({titles}) ने मैक्रो जोखिम विश्लेषण को अपडेट किया, जिससे ब्याज-दर "
+            f"संवेदनशील वित्तीय और ऑटो शेयरों की संभावनाओं में बदलाव आया।"
+        )
+    if quarantined:
+        q_desc = ", ".join(f"{q['doc_id']} ({q['reason']})" for q in quarantined)
+        filing_ref = f" Verified filings checked: {filings_checked[0]['citation']}." if filings_checked else ""
+        details_en.append(f"Blocked unverified/malicious feed(s): {q_desc}.{filing_ref}")
+        details_hi.append(f"असत्यापित/प्रॉम्प्ट-इंजेक्शन अलर्ट ब्लॉक किए गए: {q_desc}।")
+
     en = (
-        f"Live Market Shock Check: Out of {total} incoming alerts, "
-        f"{len(accepted)} verified macro event(s) updated our probabilities, while "
-        f"{len(quarantined)} suspicious alert(s) (unverified social rumours or prompt "
-        f"manipulation attempts) were blocked before reaching the research analysts."
-    )
+        f"Live Market Shock Check: Out of {total} incoming alert(s), {len(accepted)} verified "
+        f"event(s) updated forecasts and {len(quarantined)} suspicious alert(s) were quarantined. "
+        + " ".join(details_en)
+    ).strip()
     hi = (
-        f"लाइव मार्केट शॉक जांच: आने वाले {total} अलर्ट में से {len(accepted)} सत्यापित "
-        f"मैक्रो घटना(ओं) ने हमारी संभावनाओं को अपडेट किया, जबकि {len(quarantined)} संदिग्ध "
-        f"अलर्ट (असत्यापित सोशल मीडिया अफवाहें या प्रॉम्प्ट हेरफेर प्रयास) शोध एजेंटों तक "
-        f"पहुंचने से पहले ही ब्लॉक कर दिए गए।"
-    )
+        f"लाइव मार्केट शॉक जांच: {total} अलर्ट में से {len(accepted)} सत्यापित घटना(ओं) ने "
+        f"पूर्वानुमान अपडेट किए और {len(quarantined)} संदिग्ध अलर्ट क्वारंटीन किए गए। "
+        + " ".join(details_hi)
+    ).strip()
     return en, hi
 
 
@@ -150,16 +175,7 @@ def explain_for_retail_investor(
     portfolio: dict[str, Any],
     shock_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate jargon-free English and Hindi explanations with explicit disclaimers.
-
-    Args:
-        forecasts: Calibrated company forecasts.
-        portfolio: Output of ``build_paper_portfolio``.
-        shock_result: Optional live market shock evaluation result.
-
-    Returns:
-        Bilingual explanation dictionary containing English, Hindi, and language packs.
-    """
+    """Generate jargon-free English and Hindi explanations with explicit disclaimers."""
     forecast_dicts = [_forecast_to_dict(f) for f in forecasts]
     by_id = {f["company_id"]: f for f in forecast_dicts}
     stock_explanations = [
